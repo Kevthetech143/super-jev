@@ -234,6 +234,8 @@ export class Jev implements Evaluator {
     const message = `${this.profile.judgeName} HTTP ${status}`;
     if (this.profile.overloadedStatuses.includes(status)) return new Overloaded(message);
     if (status === 401) return new AuthRejected(message, `${message} (${this.profile.vendor} rejected the API key)`);
+    // 402 is the vendor's billing answer (TypeSafe: "no available API credits"): say so, it needs a human top-up, not a retry.
+    if (status === 402) return new BadReply(`${message} (${this.profile.vendor} billing: out of API credits)`);
     // Only a body that clearly says "too large" is TooBig; a bare 400 is a bad request, not split-retried.
     if (status === this.profile.tooBigStatus && /too (large|long|big)|context (length|window)|token limit|maximum context|exceeds the|payload too/i.test(body)) return new TooBig(message);
     return new BadReply(message);

@@ -439,7 +439,7 @@ test('missing API key is a clearly-marked local fallback', async () => {
 
 test('CLI: missing key falls back without touching the network', async () => {
   const root = await tempRoot(DEMO_SKILLS);
-  const out = await cliJson([root], { request: 'merge my pdfs' });
+  const out = await cliJson([root], { request: 'merge my pdfs' }, [], { SUPERJEV_SKILLS_JUDGE: 'typesafe-jev' });
   const result = parseStdout(out);
   assertCleanShape(result);
   assert.equal(result.status, 'fallback');
@@ -620,4 +620,17 @@ test('malformed inputs fail closed with exit 1 and no stdout JSON', async () => 
 
   out = await runCli(['--roots-file', rootsPath]);
   assert.equal(out.code, 1);
+});
+
+// ---------------------------------------------------------------- the real cause rides the fallback
+
+test('a judge out of credits (HTTP 402) is named in the fallback, not hidden as "no usable answers"', async () => {
+  const { Jev, guarded } = { Jev: (await import('../src/jev.ts')).Jev, guarded: (await import('../src/judge.ts')).guarded };
+  const root = await tempRoot(DEMO_SKILLS);
+  const billing = async () => new Response(JSON.stringify({ detail: { error_type: 'billing_error', message: 'Your organization has no available TypeSafe API credits.' } }), { status: 402, headers: { 'Content-Type': 'application/json' } });
+  const transport = guarded(new Jev({ apiKey: 'dummy', fetch: billing as unknown as typeof fetch }));
+  const { result } = await runSkillSearch({ roots: [root], request: 'merge my pdfs', apiKey: 'dummy', transport });
+  assert.equal(result.status, 'fallback');
+  assert.ok(result.error && /402/.test(result.error), `error names the HTTP status: ${result.error}`);
+  assert.ok(result.error && /credit|billing/i.test(result.error), `error names the billing cause: ${result.error}`);
 });
