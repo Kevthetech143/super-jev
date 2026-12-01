@@ -41,7 +41,7 @@ Rules:
 
 ## Model calls and credentials
 
-Skill search alone can use a local picker: `SUPERJEV_SKILLS_JUDGE=skillpick-r4` (one pick or none from the local top 10; `SUPERJEV_PICKER_URL` sets the server; if it is down the result is the normal local-only `fallback`). The judge is chosen by `SUPERJEV_JUDGE` (default: Jev); its key variable name comes from `skills/super-jev/judge_profiles.json` (for Jev, `TYPESAFE_API_KEY`).
+Skill search uses a local picker by default (`SUPERJEV_SKILLS_JUDGE=typesafe-jev` switches back to Jev; one pick or none from the local top 10; `SUPERJEV_PICKER_URL` sets the server; if it is down the result is the normal local-only `fallback`). The judge is chosen by `SUPERJEV_JUDGE` (default: Jev); its key variable name comes from `skills/super-jev/judge_profiles.json` (for Jev, `TYPESAFE_API_KEY`).
 
 
 - The shared runtime makes the model call only in live mode. It reads the API key from the environment only (never argv, never logs). The launcher inherits its environment into the runtime child, so a key exported in the shell reaches it with no key in the repo.

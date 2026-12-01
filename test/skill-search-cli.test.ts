@@ -439,7 +439,7 @@ test('missing API key is a clearly-marked local fallback', async () => {
 
 test('CLI: missing key falls back without touching the network', async () => {
   const root = await tempRoot(DEMO_SKILLS);
-  const out = await cliJson([root], { request: 'merge my pdfs' });
+  const out = await cliJson([root], { request: 'merge my pdfs' }, [], { SUPERJEV_SKILLS_JUDGE: 'typesafe-jev' });
   const result = parseStdout(out);
   assertCleanShape(result);
   assert.equal(result.status, 'fallback');

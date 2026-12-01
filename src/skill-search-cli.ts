@@ -120,8 +120,10 @@ export type SkillSearchOptions = {
   pickerFetch?: typeof fetch;
 };
 
-/** Skills only: SUPERJEV_SKILLS_JUDGE names a judge profile for skill search alone (e.g. skillpick-r4); unset = SUPERJEV_JUDGE. */
+/** Skills only: SUPERJEV_SKILLS_JUDGE names the judge profile for skill search alone. Unset = the local picker
+ * (skillpick-r4); set it to typesafe-jev to use the Jev judge instead. */
 export const SKILLS_JUDGE_ENV = 'SUPERJEV_SKILLS_JUDGE';
+export const DEFAULT_SKILLS_JUDGE = 'skillpick-r4';
 
 const SKILL_FILENAMES = ['SKILL.md', 'skill.md'];
 
@@ -368,8 +370,8 @@ export async function runSkillSearch(options: SkillSearchOptions): Promise<{ res
   // 5a. Local picker (profile kind "picker"): BM25 top 10 -> one skill or none. Any failure (mini down,
   //     timeout, bad reply) is the same clearly-marked local fallback; never no_match, never a throw.
   const env = options.env ?? process.env;
-  const profile = loadJudgeProfile(env[SKILLS_JUDGE_ENV]?.trim() || undefined, undefined, env);
-  if (profile.kind === 'picker') {
+  const profile = loadJudgeProfile(env[SKILLS_JUDGE_ENV]?.trim() || DEFAULT_SKILLS_JUDGE, undefined, env);
+  if (profile.kind === 'picker' && !options.transport) {
     const top = scoreLocal(skills, request, context, PICKER_TOP_N);
     try {
       const { pick, model } = await pickSkill(profile, request, top, { fetch: options.pickerFetch, timeoutMs: options.timeoutMs, env });

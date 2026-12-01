@@ -23,10 +23,10 @@ async function root(): Promise<string> {
   }
   return dir;
 }
-const PICKER_ENV = { [SKILLS_JUDGE_ENV]: 'skillpick-r4' } as NodeJS.ProcessEnv;
+const PICKER_ENV = {} as NodeJS.ProcessEnv; // unset = the skills default, the picker
 const reply = (content: string, status = 200) => (async () => new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status })) as unknown as typeof fetch;
 
-test('the picker profile is selectable by name and is not the default', () => {
+test('the picker profile is selectable by name; it is the skills default, typesafe-jev stays the general default', () => {
   assert.equal(loadJudgeProfile(undefined, undefined, {}).name, 'typesafe-jev');
   const p = loadJudgeProfile('skillpick-r4');
   assert.equal(p.kind, 'picker');
@@ -104,11 +104,11 @@ test('a real refused connection (the mini is down) is the same clean fallback', 
   assert.ok(result.candidates.length > 0);
 });
 
-test('without the skills-judge setting the picker is never called', async () => {
+test('SUPERJEV_SKILLS_JUDGE=typesafe-jev keeps the Jev path; the picker is never called', async () => {
   const r = await root();
   let called = false;
   const spy = (async () => { called = true; return new Response('{}'); }) as unknown as typeof fetch;
-  const { result } = await runSkillSearch({ roots: [r], request: 'merge my pdfs into one file', env: {}, pickerFetch: spy });
+  const { result } = await runSkillSearch({ roots: [r], request: 'merge my pdfs into one file', env: { [SKILLS_JUDGE_ENV]: 'typesafe-jev' } as NodeJS.ProcessEnv, pickerFetch: spy });
   assert.equal(called, false);
   assert.equal(result.source, 'local');
   assert.equal(result.status, 'fallback'); // no TypeSafe key in the clean test env: the old path, unchanged
