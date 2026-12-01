@@ -370,7 +370,16 @@ export async function runSkillSearch(options: SkillSearchOptions): Promise<{ res
   // 5a. Local picker (profile kind "picker"): BM25 top 10 -> one skill or none. Any failure (mini down,
   //     timeout, bad reply) is the same clearly-marked local fallback; never no_match, never a throw.
   const env = options.env ?? process.env;
-  const profile = loadJudgeProfile(env[SKILLS_JUDGE_ENV]?.trim() || DEFAULT_SKILLS_JUDGE, undefined, env);
+  let profile;
+  try { profile = loadJudgeProfile(env[SKILLS_JUDGE_ENV]?.trim() || DEFAULT_SKILLS_JUDGE, undefined, env); }
+  catch (error) {
+    // A mistyped SUPERJEV_SKILLS_JUDGE must not stop the search: say so and return the local ranking.
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      result: { status: 'fallback', candidates: localTop, source: 'local', metadataSkipped: skipped, duplicateCount: duplicates, usage: zeroUsage(), error: `${SKILLS_JUDGE_ENV}: ${shortDiagnostic(message)}; local-only results` },
+      diagnostics
+    };
+  }
   if (profile.kind === 'picker' && !options.transport) {
     const top = scoreLocal(skills, request, context, PICKER_TOP_N);
     try {

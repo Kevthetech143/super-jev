@@ -114,6 +114,16 @@ test('SUPERJEV_SKILLS_JUDGE=typesafe-jev keeps the Jev path; the picker is never
   assert.equal(result.status, 'fallback'); // no TypeSafe key in the clean test env: the old path, unchanged
 });
 
+test('an unknown SUPERJEV_SKILLS_JUDGE name falls back to the local ranking, never stops the search', async () => {
+  const r = await root();
+  const local = (await runSkillSearch({ roots: [r], request: 'merge my pdfs into one file', localOnly: true, env: {} })).result.candidates.map(c => c.id);
+  const { result } = await runSkillSearch({ roots: [r], request: 'merge my pdfs into one file', env: { [SKILLS_JUDGE_ENV]: 'no-such-judge' } as NodeJS.ProcessEnv });
+  assert.equal(result.status, 'fallback');
+  assert.equal(result.source, 'local');
+  assert.match(result.error ?? '', /SUPERJEV_SKILLS_JUDGE: unknown judge "no-such-judge"/);
+  assert.deepEqual(result.candidates.map(c => c.id), local);
+});
+
 test('pickSkill errors are plain Errors (the caller turns them into a fallback)', async () => {
   const p = loadJudgeProfile('skillpick-r4');
   await assert.rejects(() => pickSkill(p, 'q', [{ name: 'a', description: 'd' }], { fetch: reply('{}', 503), env: {} }), /HTTP 503/);
