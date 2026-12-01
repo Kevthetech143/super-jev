@@ -47,6 +47,8 @@
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { getJudge, keyEnv, keyPresent } from './judge.ts';
+import { loadJudgeProfile } from './judge-profile.ts';
+import { PICKER_TOP_N, pickSkill } from './picker.ts';
 import { extractDescription } from './catalog-build-cli.ts';
 import {
   DEFAULT_CONTEXT_TURNS, DEFAULT_FETCH_FLOOR, DEFAULT_FETCH_MARGIN,
@@ -84,7 +86,7 @@ export type SkillSearchUsage = {
 export type SkillSearchResult = {
   status: SkillSearchStatus;
   candidates: SkillCandidate[];
-  source: 'local' | 'jev';
+  source: 'local' | 'jev' | 'picker';
   /** Skills excluded for an empty/malformed description or an unreadable skill file. */
   metadataSkipped: number;
   /** Same skill name under a later root; the first root's copy won. */
@@ -113,7 +115,13 @@ export type SkillSearchOptions = {
   apiKey?: string;
   /** Test-only override of the fixed CLI timeout. The CLI never sets this. */
   timeoutMs?: number;
+  /** Test-only: the environment (default process.env) and the fetch the local picker uses. */
+  env?: NodeJS.ProcessEnv;
+  pickerFetch?: typeof fetch;
 };
+
+/** Skills only: SUPERJEV_SKILLS_JUDGE names a judge profile for skill search alone (e.g. skillpick-r4); unset = SUPERJEV_JUDGE. */
+export const SKILLS_JUDGE_ENV = 'SUPERJEV_SKILLS_JUDGE';
 
 const SKILL_FILENAMES = ['SKILL.md', 'skill.md'];
 
@@ -357,6 +365,28 @@ export async function runSkillSearch(options: SkillSearchOptions): Promise<{ res
   if (options.localOnly) {
     return { result: { status: 'suggestions', candidates: localTop, source: 'local', metadataSkipped: skipped, duplicateCount: duplicates }, diagnostics };
   }
+  // 5a. Local picker (profile kind "picker"): BM25 top 10 -> one skill or none. Any failure (mini down,
+  //     timeout, bad reply) is the same clearly-marked local fallback; never no_match, never a throw.
+  const env = options.env ?? process.env;
+  const profile = loadJudgeProfile(env[SKILLS_JUDGE_ENV]?.trim() || undefined, undefined, env);
+  if (profile.kind === 'picker') {
+    const top = scoreLocal(skills, request, context, PICKER_TOP_N);
+    try {
+      const { pick, model } = await pickSkill(profile, request, top, { fetch: options.pickerFetch, timeoutMs: options.timeoutMs, env });
+      const usage: SkillSearchUsage = { ...zeroUsage(), calls: 1 };
+      if (pick === 'none') {
+        return { result: { status: 'no_match', candidates: [], source: 'picker', metadataSkipped: skipped, duplicateCount: duplicates, model, usage }, diagnostics };
+      }
+      const chosen = top.find(s => s.name === pick)!;
+      return { result: { status: 'suggestions', candidates: [toCandidate(chosen)], source: 'picker', metadataSkipped: skipped, duplicateCount: duplicates, model, usage }, diagnostics };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        result: { status: 'fallback', candidates: localTop, source: 'local', metadataSkipped: skipped, duplicateCount: duplicates, usage: zeroUsage(), error: `Picker unavailable (${shortDiagnostic(message)}); local-only results` },
+        diagnostics
+      };
+    }
+  }
   // 5. Judge path. A missing key is a clearly-marked local fallback, never
   //    a no_match and never a thrown error.
   const apiKey = options.apiKey ?? '';
@@ -403,7 +433,10 @@ export async function runSkillSearch(options: SkillSearchOptions): Promise<{ res
     }
     if (!run.ranked.length) {
       // The judge returned no usable answers: a service failure, never a no-match.
-      return fallback('Judge returned no usable answers; local-only results', usage);
+      // Name the first real cause (e.g. "Jev HTTP 402 (... out of API credits)") so a billing or auth
+      // failure is not mistaken for bad answers.
+      const cause = run.errors?.length ? `: ${shortDiagnostic(run.errors[0])}` : '';
+      return fallback(`Judge returned no usable answers${cause}; local-only results`, usage);
     }
     const byId = new Map(skills.map(s => [s.id, s]));
     const hydrate = (list: Array<{ id: string }>): SkillCandidate[] =>

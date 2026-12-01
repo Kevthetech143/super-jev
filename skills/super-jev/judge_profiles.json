@@ -99,6 +99,50 @@
    "calibrated": false,
    "vendor": "Laya",
    "judge_name": "Laya"
+  },
+  "skillpick-r4": {
+   "_source": "Local skill picker: Qwen3.5-2B fine-tune r4 (q8 gguf) served by llama-server on the Mac mini (launchd com.kelvin.skillpicker). kind picker = skills path only (skill-search): prompt is the r4 training format, request + BM25 top 10 -> one skill or none. api_url is the chat-completions URL; SUPERJEV_PICKER_URL replaces it. Measured on the 122-item exam_hard set: top-1 70.1% (68/97), none recall 0.76 (19/25). NOT a Jev-style judge: window and calibration numbers are copied, UNCALIBRATED, never used by ask.py.",
+   "api_url": "http://100.107.229.114:18099/v1/chat/completions",
+   "model": "picker-r4-q8",
+   "window_tokens": 4096,
+   "max_questions_per_call": 1,
+   "input_usd_per_mtok": 0,
+   "max_parts": 40,
+   "confidence_line": 0.8,
+   "file_ceiling_bytes": 4000,
+   "gate_window_tokens": 512,
+   "read_chars": 14000,
+   "nav_timeout_ms": 15000,
+   "kind": "picker",
+   "aliases": [
+    "skillpick",
+    "picker"
+   ],
+   "key_env": "",
+   "bytes_per_token": 2,
+   "input_cap_headroom": 64,
+   "call_headroom": 128,
+   "overloaded_statuses": [
+    429,
+    503,
+    529
+   ],
+   "retry_attempts": 4,
+   "retry_first_delay_ms": 1000,
+   "too_big_status": 400,
+   "sure_line": 0.9,
+   "confirm_floor": 0.85,
+   "source_floor": 0.7,
+   "claim_content_floor": 0.6,
+   "preflight_strong": 0.85,
+   "outcome_line": 0.75,
+   "max_confidence_above_peak": 0.05,
+   "api_url_env": "SUPERJEV_PICKER_URL",
+   "key_required": false,
+   "confidence_field": "confidence",
+   "calibrated": false,
+   "vendor": "SkillPicker",
+   "judge_name": "Picker"
   }
  }
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A local skill picker can pick skills (opt-in; Jev stays the default).** New judge profile `skillpick-r4` (kind `picker`): `SUPERJEV_SKILLS_JUDGE=skillpick-r4` makes `dispatch.py skills` send the request plus the local top 10 skills to a local OpenAI-compatible model (`SUPERJEV_PICKER_URL` replaces the profile URL) and return its one pick, or no match. If the picker is down, slow or answers badly, the result is the usual local-only `fallback`. A judge that is out of credits (HTTP 402) is now named in the skill-search fallback instead of "no usable answers". Tests: `test/picker.test.ts`, `test/picker-exam.test.ts` (frozen exam, skipped without its env), `test/skill-search-cli.test.ts`.
+
 ## 1.0.148 — 2026-11-23
 
 - **Harness-only asks run faster (no change to answers).** In harness-only mode the content check no longer spawns a navigation process (the judge door is shut, so every readable file ended unchecked anyway; held-secret handling is unchanged), and the stat memo reads one path by key instead of loading the whole table on every ask. Tests: `skills/super-jev/tests/test_harness_check_each.py`, `skills/super-jev/tests/test_stat_memo_lookup.py` (PR 420).
