@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.0.149 — 2026-12-01
+
 - **Skill search now uses a local picker by default; Jev stays selectable.** New judge profile `skillpick-r4` (kind `picker`) is the default for `dispatch.py skills` only (`SUPERJEV_SKILLS_JUDGE=typesafe-jev` restores Jev; ask, check and the rest are unchanged). It sends the request plus the local top 10 skills to a local OpenAI-compatible model (`SUPERJEV_PICKER_URL` replaces the profile URL) and returns its one pick, or no match. If the picker is down, slow or answers badly, the result is the usual local-only `fallback`. A judge that is out of credits (HTTP 402) is now named in the skill-search fallback instead of "no usable answers". Tests: `test/picker.test.ts`, `test/picker-exam.test.ts` (frozen exam, skipped without its env), `test/skill-search-cli.test.ts`.
 
 ## 1.0.148 — 2026-11-23
