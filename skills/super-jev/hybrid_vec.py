@@ -41,9 +41,10 @@ VEC_ALONE_MIN_COSINE = 0.45
 # Relative RRF floor for final read-slot selection (keeps top-1..10 single-branch rescues while
 # dropping weak single-branch tail noise).
 HYBRID_REL_FLOOR = 0.45
-# Pre-RRF lexical noise floor: drop weak lexical tail candidates (< 25% of top lexical score)
-# before rank-only RRF fusion so an incidental single-term match with cosine=0 cannot borrow
-# lexical rank 2 and leak past HYBRID_REL_FLOOR (true semantic rescues still enter via vec_paths).
+# Pre-RRF lexical floor for dual-branch candidates: a document not in `vec_paths` (cosine < VEC_MIN_COSINE)
+# must clear lexical-only FALLBACK_REL_FLOOR (0.55) so weak zero-cosine lexical hits never leak; a document
+# that IS corroborated by `vec_paths` can also contribute lexical RRF down to 25% of top lexical score
+# (and true semantic rescues below 25% still enter via `vec_paths`).
 HYBRID_LEX_REL_FLOOR = 0.25
 CACHE_FILENAME = "hybrid-vec-blink8m.sqlite"
 CACHE_VERSION = 1

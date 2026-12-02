@@ -35,71 +35,65 @@ const CONTEXT_WEIGHT = 0.35;
 
 export const BASE_STOPWORDS: ReadonlySet<string> = new Set([
   'a', 'an', 'the', 'is', 'was', 'are', 'were', 'did', 'does', 'do', 'what', 'where',
-  'who', 'how', 'why', 'when', 'which', 'of', 'for', 'to', 'in', 'on', 'and', 'or',
-  'his', 'her', 'their', 'my', 'your', 'its', 'it', 'this', 'that', 'with', 'at',
-  'by', 'from', 'as', 'be', 'been', 'has', 'have', 'had',
-  'i', 'me', 'we', 'our', 'us', 'you', 'can', 'could', 'should', 'would', 'will', 'get',
-  'got', 'much', 'many', 'any', 'now', 'still', 'need', 'there', 'about', 'into', 'out',
-  'whats', 'hows', 'whens', 'wheres', 'whos', 'im', 'ive', 'dont', 'not', 'no', 'yes',
-  'all', 'some', 'just', 'so', 'if', 'than', 'then', 'up', 'tell', 'know', 'right',
+  'who', 'how', 'why', 'when', 'which', 'of', 'for', 'to', 'and', 'or', 'but',
+  'his', 'her', 'their', 'my', 'your', 'its', 'it', 'this', 'that', 'these', 'those',
+  'with', 'at', 'by', 'from', 'as', 'be', 'been', 'being', 'has', 'have', 'had',
+  'i', 'me', 'we', 'our', 'us', 'you', 'can', 'could', 'should', 'would', 'will',
+  'get', 'got', 'any', 'some', 'still', 'need', 'there', 'here', 'about',
+  'whats', 'hows', 'whens', 'wheres', 'whos', 'im', 'ive', 'dont', 'just', 'so', 'if',
+  'than', 'then', 'tell',
   // Spanish functional words (mirrors ask.py)
   'que', 'cual', 'cuales', 'quien', 'quienes', 'como', 'donde', 'cuando', 'cuanto', 'cuanta',
-  'cuantos', 'cuantas', 'por', 'para', 'con', 'sin', 'del', 'los', 'las', 'una', 'uno', 'unos',
+  'cuantos', 'cuantas', 'por', 'para', 'con', 'del', 'los', 'las', 'una', 'unos',
   'unas', 'mis', 'tus', 'sus', 'esta', 'este', 'estos', 'estas', 'esa', 'ese', 'eso',
   'fue', 'muy', 'pero', 'tiene', 'tengo'
 ]);
 
-// Pure discourse/conversational filler words (distinguishing qualifiers such as
-// old/new/first/last/next/work/today/back/down/real/best/good/better/big/small are kept).
+// Pure discourse/conversational filler words only.
+// Distinguishing qualifiers (directional, temporal, numeric, polar, size/quality:
+// old/new/first/second/third/last/next/work/today/back/left/right/up/down/in/out/on/off/
+// before/after/one..ten/no/not/never/without/top/bottom/front/high/low/all/both/each/only/
+// same/other/real/best/good/better/big/small) are deliberately NOT stripped.
 export const CONVERSATIONAL_STOPWORDS: ReadonlySet<string> = new Set([
   ...BASE_STOPWORDS,
-  'yet', 'too', 'also', 'even', 'very', 'more', 'most', 'really', 'actually', 'already',
-  'since', 'before', 'after', 'over', 'under', 'through', 'between', 'these', 'those',
-  'each', 'every', 'other', 'another', 'same', 'such', 'own', 'only', 'here', 'again',
-  'once', 'always', 'never', 'maybe', 'perhaps', 'please', 'hey', 'ok', 'okay', 'well',
-  'like', 'kind', 'sort', 'lot', 'lots', 'bit', 'thing', 'things', 'something', 'anything',
-  'everything', 'nothing', 'way', 'one', 'two', 'let', 'lets', 'make', 'made', 'done',
-  'doing', 'using', 'used', 'use', 'go', 'going', 'went', 'come', 'came', 'see', 'look',
-  'looks', 'looking', 'say', 'said', 'says', 'want', 'wanted', 'trying', 'try', 'think',
-  'thought', 'find', 'found', 'keep', 'keeps', 'take', 'give', 'given', 'put',
-  'weve', 'youve', 'theyve', 'thats', 'theres', 'heres', 'doesnt', 'didnt', 'cant',
-  'wont', 'couldnt', 'wouldnt', 'shouldnt', 'isnt', 'arent', 'wasnt', 'werent',
-  'currently', 'basically', 'simply', 'easily', 'theoretically', 'curious', 'understand',
-  'walk', 'left', 'able', 'mean', 'meant', 'guess', 'forgot', 'ahead', 'off'
+  'please', 'hey', 'hi', 'hello', 'thanks', 'thank', 'ok', 'okay', 'well',
+  'show', 'find', 'look', 'see', 'want', 'really', 'actually', 'basically', 'maybe',
+  'perhaps', 'kind', 'sort', 'thing', 'things', 'stuff', 'very', 'too', 'also', 'already',
+  'yet', 'even', 'weve', 'youve', 'theyve', 'thats', 'theres', 'heres'
 ]);
 
-export const GENERAL_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
-  verify: ['check', 'feedback', 'validate', 'confirm'],
-  rebalance: ['watchlist', 'allocation'],
-  holdings: ['positions', 'watchlist'],
-  money: ['funding', 'revenue', 'cash'],
-  kidney: ['renal'],
-  renal: ['kidney'],
-  mom: ['mother'],
-  mother: ['mom'],
-  dad: ['father'],
-  father: ['dad'],
-  computer: ['hardware', 'machine', 'desktop', 'workstation'],
-  hardware: ['computer', 'machine', 'gpu', 'cpu'],
-  quirk: ['bug', 'issue', 'gotcha', 'glitch'],
-  kick: ['ban', 'cancel', 'terminate', 'discipline', 'suspend'],
-  failing: ['broken', 'error', 'retry', 'down', 'failure'],
-  fail: ['broken', 'error', 'retry', 'failure'],
-  stuck: ['frozen', 'hung', 'unresponsive', 'stopped', 'dead'],
-  stopped: ['stuck', 'frozen', 'hung', 'unresponsive'],
-  philosophy: ['framework', 'principles', 'guidelines', 'rules'],
-  information: ['fact', 'facts', 'data', 'claim', 'evidence'],
-  open: ['pending', 'unresolved', 'outstanding', 'todo'],
-  pending: ['open', 'unresolved', 'outstanding', 'todo'],
-  signup: ['register', 'registration', 'enroll', 'account', 'portal'],
-  increment: ['improve', 'improvement', 'upgrade', 'enhancement'],
-  flow: ['pipeline', 'workflow', 'process'],
-  steps: ['workflow', 'pipeline', 'process', 'stages'],
-  cycle: ['loop', 'pipeline', 'workflow'],
-  buying: ['buy', 'purchase'],
-  win: ['winning', 'winner'],
-  winning: ['win', 'winner']
-};
+export const GENERAL_SYNONYMS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['verify', ['check', 'feedback', 'validate', 'confirm']],
+  ['rebalance', ['watchlist', 'allocation']],
+  ['holdings', ['positions', 'watchlist']],
+  ['money', ['funding', 'revenue', 'cash']],
+  ['kidney', ['renal']],
+  ['renal', ['kidney']],
+  ['mom', ['mother']],
+  ['mother', ['mom']],
+  ['dad', ['father']],
+  ['father', ['dad']],
+  ['computer', ['hardware', 'machine', 'desktop', 'workstation']],
+  ['hardware', ['computer', 'machine', 'gpu', 'cpu']],
+  ['quirk', ['bug', 'issue', 'gotcha', 'glitch']],
+  ['kick', ['ban', 'cancel', 'terminate', 'discipline', 'suspend']],
+  ['failing', ['broken', 'error', 'retry', 'down', 'failure']],
+  ['fail', ['broken', 'error', 'retry', 'failure']],
+  ['stuck', ['frozen', 'hung', 'unresponsive', 'stopped', 'dead']],
+  ['stopped', ['stuck', 'frozen', 'hung', 'unresponsive']],
+  ['philosophy', ['framework', 'principles', 'guidelines', 'rules']],
+  ['information', ['fact', 'facts', 'data', 'claim', 'evidence']],
+  ['open', ['pending', 'unresolved', 'outstanding', 'todo']],
+  ['pending', ['open', 'unresolved', 'outstanding', 'todo']],
+  ['signup', ['register', 'registration', 'enroll', 'account', 'portal']],
+  ['increment', ['improve', 'improvement', 'upgrade', 'enhancement']],
+  ['flow', ['pipeline', 'workflow', 'process']],
+  ['steps', ['workflow', 'pipeline', 'process', 'stages']],
+  ['cycle', ['loop', 'pipeline', 'workflow']],
+  ['buying', ['buy', 'purchase']],
+  ['win', ['winning', 'winner']],
+  ['winning', ['win', 'winner']]
+]);
 
 function isAscii(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -298,7 +292,7 @@ function expandDocTokens(tlist: string[]): string[] {
     out.push(w);
     const st = stemWord(w);
     if (st !== w) out.push(st);
-    const syns = GENERAL_SYNONYMS[w];
+    const syns = GENERAL_SYNONYMS.get(w);
     if (syns) {
       for (const s of syns) out.push(s);
     }
@@ -330,8 +324,8 @@ function buildQueryTerms(text: string): { clean: string[]; qterms: Set<string> }
     qterms.add(w);
     const st = stemWord(w);
     if (st !== w) qterms.add(st);
-    for (const s of GENERAL_SYNONYMS[w] ?? []) qterms.add(s);
-    for (const s of GENERAL_SYNONYMS[st] ?? []) qterms.add(s);
+    for (const s of GENERAL_SYNONYMS.get(w) ?? []) qterms.add(s);
+    for (const s of GENERAL_SYNONYMS.get(st) ?? []) qterms.add(s);
   }
   for (let i = 0; i < clean.length - 1; i++) {
     const a = clean[i];
@@ -339,7 +333,7 @@ function buildQueryTerms(text: string): { clean: string[]; qterms: Set<string> }
     if (a.length >= 2 && b.length >= 2) {
       const fused = a + b;
       qterms.add(fused);
-      for (const s of GENERAL_SYNONYMS[fused] ?? []) qterms.add(s);
+      for (const s of GENERAL_SYNONYMS.get(fused) ?? []) qterms.add(s);
     }
   }
   return { clean, qterms };

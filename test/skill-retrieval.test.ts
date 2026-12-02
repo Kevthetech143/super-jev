@@ -195,13 +195,64 @@ test('widened_skills respects context turns and is deterministic', () => {
 });
 
 test('distinguishing qualifiers are preserved and not stripped as conversational filler', () => {
-  for (const w of ['old', 'new', 'first', 'last', 'next', 'work', 'today', 'back', 'down', 'real', 'best', 'good', 'better', 'big', 'small']) {
+  const mustKeep = [
+    'old', 'new', 'first', 'second', 'third', 'last', 'next', 'work', 'today', 'back',
+    'left', 'right', 'up', 'down', 'in', 'out', 'on', 'off', 'before', 'after',
+    'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten',
+    'no', 'not', 'never', 'without', 'top', 'bottom', 'front', 'high', 'low',
+    'all', 'both', 'each', 'only', 'same', 'other', 'real', 'best', 'good', 'better', 'big', 'small'
+  ];
+  for (const w of mustKeep) {
     assert.equal(CONVERSATIONAL_STOPWORDS.has(w), false, `${w} must not be a stopword`);
   }
   const skills: IndexableSkill[] = [
     { id: 'old-backup', name: 'old-backup', path: '/r/old-backup/SKILL.md', description: 'Restore an old backup archive.' },
-    { id: 'new-backup', name: 'new-backup', path: '/r/new-backup/SKILL.md', description: 'Create a new backup snapshot.' }
+    { id: 'new-backup', name: 'new-backup', path: '/r/new-backup/SKILL.md', description: 'Create a new backup snapshot.' },
+    { id: 'left-knee', name: 'left-knee', path: '/r/left-knee/SKILL.md', description: 'Review left knee MRI result.' },
+    { id: 'right-knee', name: 'right-knee', path: '/r/right-knee/SKILL.md', description: 'Review right knee MRI result.' }
   ];
   assert.equal(scoreSkillsWidened(skills, 'restore my old backup', [], 2)[0].id, 'old-backup');
   assert.equal(scoreSkillsWidened(skills, 'create a new backup', [], 2)[0].id, 'new-backup');
+  assert.equal(scoreSkillsWidened(skills, 'what was my left knee result', [], 2)[0].id, 'left-knee');
+});
+
+test('Object.prototype property names in skill text or queries never crash or corrupt ranking', async () => {
+  const protoWords = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__'];
+  const skills: IndexableSkill[] = [
+    {
+      id: 'class-ctor',
+      name: 'class-ctor',
+      path: '/r/class-ctor/SKILL.md',
+      description: 'Explains a class constructor, toString, valueOf, hasOwnProperty, and __proto__ hooks.'
+    },
+    {
+      id: 'csv-parser',
+      name: 'csv-parser',
+      path: '/r/csv-parser/SKILL.md',
+      description: 'Parse and validate CSV spreadsheet files.'
+    }
+  ];
+
+  // Query containing each Object.prototype property name must never throw
+  for (const pw of protoWords) {
+    const ranked = scoreSkillsWidened(skills, `explain ${pw} behavior in javascript`, [], 2);
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].id, 'class-ctor', `expected class-ctor first for ${pw}`);
+  }
+  // Ordinary query when a catalog skill contains prototype property names must also succeed
+  const csvRanked = scoreSkillsWidened(skills, 'parse csv spreadsheet', [], 2);
+  assert.equal(csvRanked[0].id, 'csv-parser');
+
+  // End-to-end local-only check with a skill whose description says "Explains a class constructor"
+  const root = await mkdtemp(join(tmpdir(), 'sj-proto-skill-'));
+  tempDirs.push(root);
+  const dir = join(root, 'class-ctor');
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    join(dir, 'SKILL.md'),
+    '---\nname: class-ctor\ndescription: "Explains a class constructor and toString valueOf hasOwnProperty __proto__"\n---\n# Class constructor\n'
+  );
+  const res = await runSkillSearch({ roots: [root], request: 'how does a class constructor work', localOnly: true });
+  assert.equal(res.result.status, 'suggestions');
+  assert.equal(res.result.candidates[0]?.id, 'class-ctor');
 });

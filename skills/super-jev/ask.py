@@ -3380,16 +3380,20 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             )
         _STAGE["hybrid_vec"] = vtrace
         if vec_paths:
+            vec_set = set(vec_paths)
             lex_runs = {d for d in {os.path.dirname(r[1]) for r in lex_capped[:limit * 4]} if is_run_folder(d)}
             lex_lead_row = next(
                 (r for r in lex_capped if os.path.dirname(r[1]) not in lex_runs),
                 lex_capped[0] if lex_capped else None,
             )
             lex_lead = min(lex_lead_row[0], base_top) if lex_lead_row else 0.0
-            lex_floor = lex_lead * hybrid_vec.HYBRID_LEX_REL_FLOOR
+            lex_only_floor = lex_lead * FALLBACK_REL_FLOOR
+            lex_hybrid_floor = lex_lead * hybrid_vec.HYBRID_LEX_REL_FLOOR
             lex_for_rrf = [
                 r for r in lex_capped[:hybrid_vec.VEC_TOP_K]
-                if r[0] >= lex_floor or r[1] in living_set
+                if r[0] >= lex_only_floor
+                or (r[1] in vec_set and r[0] >= lex_hybrid_floor)
+                or r[1] in living_set
             ]
             lex_paths = [p for _, p, _ in lex_for_rrf]
             fused = hybrid_vec.rrf_fuse(

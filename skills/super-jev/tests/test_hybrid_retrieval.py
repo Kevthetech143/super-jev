@@ -527,14 +527,31 @@ def test_distinguishing_qualifiers_not_dropped_as_stopwords(tmp_path, monkeypatc
     monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(list(paths.values())))
     monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
 
-    for qualifier in ("old", "new", "first", "last", "next", "work", "today", "back", "down", "real", "best", "good", "better", "big", "small"):
+    for qualifier in (
+        "old", "new", "first", "second", "third", "last", "next", "work", "today", "back",
+        "left", "right", "up", "down", "in", "out", "on", "off", "before", "after",
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "no", "not", "never", "without", "top", "bottom", "front", "high", "low",
+        "all", "both", "each", "only", "same", "other",
+        "real", "best", "good", "better", "big", "small",
+    ):
+        assert qualifier not in lexical_wide.BASE_STOPWORDS
         assert qualifier not in lexical_wide.CONVERSATIONAL_STOPWORDS
+
+    left_knee = tmp_path / "left-knee.md"
+    left_knee.write_text("# Left knee MRI\nLeft knee MRI result: intact meniscus, no tear.\n")
+    right_knee = tmp_path / "right-knee.md"
+    right_knee.write_text("# Right knee MRI\nRight knee MRI result: mild sprain.\n")
+    paths["left-knee.md"] = left_knee
+    paths["right-knee.md"] = right_knee
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(list(paths.values())))
 
     for q, want_name, unwanted_name in [
         ("what was my old phone number", "old-phone.md", "new-phone.md"),
         ("what is my work address", "work-address.md", "home-address.md"),
         ("what was my first car", "first-car.md", "last-car.md"),
         ("what was my last car", "last-car.md", "first-car.md"),
+        ("what was my left knee result", "left-knee.md", "right-knee.md"),
     ]:
         got = [Path(p).name for _, p, _ in ask.word_search(q, ["p1"])]
         assert got and got[0] == want_name, (q, got)
@@ -608,3 +625,60 @@ def test_hybrid_pre_rrf_lexical_floor_drops_weak_single_term_noise_while_keeping
     assert names_b[0] == "kidney.md"
     assert "renal_panel.md" in names_b
     assert "mortgage.md" not in names_b
+
+
+def test_hybrid_25_to_55_band_blocks_cosine_zero_and_keeps_vector_corroborated(tmp_path, monkeypatch):
+    """A document in the 25%-55% lexical band with cosine=0 must NOT leak past FALLBACK_REL_FLOOR (0.55)
+    when hybrid is on; a document in the same 25%-55% band that IS corroborated by the vector model
+    (cosine >= VEC_MIN_COSINE) DOES stay in hybrid results."""
+    wifi = tmp_path / "wifi.md"
+    wifi.write_text("# Third floor setup\nThe home office sits on the third floor beside the router.\n")
+    address = tmp_path / "address.md"
+    address.write_text("# Mailing address\nOur home office mailing address is 42 Oak Lane.\n")
+    floorplan = tmp_path / "floorplan.md"
+    floorplan.write_text("# House layout\nThe home office room upstairs has two windows.\n")
+    filler_a = tmp_path / "groceries.md"
+    filler_a.write_text("# Groceries\nApples bananas oats.\n")
+    filler_b = tmp_path / "garden.md"
+    filler_b.write_text("# Garden\nWater tomatoes every morning.\n")
+    filler_c = tmp_path / "taxes.md"
+    filler_c.write_text("# Taxes\nQuarterly estimated filing notes.\n")
+
+    docs = [wifi, address, floorplan, filler_a, filler_b, filler_c]
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs))
+
+    # Prove address.md and floorplan.md BOTH sit strictly in the 25%-55% lexical band (dropped by lexical-only 0.55).
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+    lex_only = ask.word_search("what floor is my home office on", ["p1"])
+    assert [Path(p).name for _, p, _ in lex_only] == ["wifi.md"]
+    all_lex = {Path(p).name: sc for sc, p, _ in ask._STAGE["word"]["all"]}
+    top_sc = all_lex["wifi.md"]
+    assert top_sc * hybrid_vec.HYBRID_LEX_REL_FLOOR <= all_lex["address.md"] < top_sc * ask.FALLBACK_REL_FLOOR
+    assert top_sc * hybrid_vec.HYBRID_LEX_REL_FLOOR <= all_lex["floorplan.md"] < top_sc * ask.FALLBACK_REL_FLOOR
+
+    # Enable hybrid: wifi=1.0, floorplan=0.80 (corroborated!), address=0.0 (uncorroborated!)
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+
+    def _enc(texts):
+        rows = []
+        for t in texts:
+            tl = t.lower()
+            if "router" in tl or "what floor is my home office" in tl:
+                rows.append([1.0, 0.0, 0.0, 0.0])
+            elif "house layout" in tl or "study room" in tl:
+                rows.append([0.80, 0.60, 0.0, 0.0])
+            elif "mailing address" in tl or "oak lane" in tl:
+                rows.append([0.0, 0.0, 1.0, 0.0])
+            else:
+                rows.append([0.0, 0.0, 0.0, 1.0])
+        return np.array(rows, dtype=np.float32)
+
+    got = ask.word_search(
+        "what floor is my home office on", ["p1"],
+        vec_cache_path=tmp_path / "vec_band.sqlite",
+        vec_encoder=_enc,
+    )
+    names = [Path(p).name for _, p, _ in got]
+    assert names[0] == "wifi.md"
+    assert "floorplan.md" in names
+    assert "address.md" not in names
