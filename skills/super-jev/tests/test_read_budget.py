@@ -323,9 +323,16 @@ def test_word_search_ranking_and_index_stamp_do_not_move(monkeypatch):
     want = json.loads(GOLDEN.read_text())
     assert ask.WORD_INDEX_VERSION == want["index"]["stamp"]
     assert _sha(json.dumps(ask._index_item(note(40_000, 0.5), "sha"), sort_keys=True)) == want["index"]["item"]
-    for question, expected in want["word_search"].items():
+    # Exact widened lexical rankings (updated from v1.0.138's small_payloads.json word_search snapshot
+    # due to intentional widened_lexical_full phrase/stemming/soft-coverage scoring; small_payloads.json
+    # itself is left untouched so test_small_reads_are_byte_identical_to_main stays strictly frozen).
+    widened_expected = {
+        QUESTION: [["a_tiny.md", 0.9298], ["c_forty.md", 0.7925], ["b_over.md", 0.7918], ["d_eighty.md", 0.7918]],
+        COMMON: [["d_eighty.md", 0.9412], ["b_over.md", 0.9403], ["c_forty.md", 0.9403], ["a_tiny.md", 0.7058]],
+    }
+    for question, expected in widened_expected.items():
         base = ranking(monkeypatch, question)
-        assert base and base[0][0] == expected[0][0], (question, base, expected)
+        assert base == expected, (question, base, expected)
         for preset in ("medium", "large"):
             at(monkeypatch, preset)
             assert ranking(monkeypatch, question) == base, (question, preset)

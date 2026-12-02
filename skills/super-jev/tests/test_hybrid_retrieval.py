@@ -330,3 +330,121 @@ def test_fts_wide_variants_matches_full_vocab_scan(tmp_path, monkeypatch):
     assert got_v == want_v
     assert got_sv == want_sv
     idx.close()
+
+
+def test_vector_branch_on_keeps_not_found_on_nonsense_and_drops_unrelated_notes(tmp_path, monkeypatch):
+    """Regression for Opus review Finding #1: turning on the vector branch must NEVER turn
+    a nonsense question into matches or leak unrelated notes alongside a single real hit."""
+    notes = [
+        tmp_path / "n0.md",
+        tmp_path / "n1.md",
+        tmp_path / "n2.md",
+        tmp_path / "n3.md",
+        tmp_path / "n4.md",
+    ]
+    notes[0].write_text("# Kidney labs\nKidney filtration rate checked in June.\n")
+    notes[1].write_text("# Groceries\nMilk eggs bread apples bananas.\n")
+    notes[2].write_text("# Garden\nTomatoes planted in May watering schedule.\n")
+    notes[3].write_text("# Car\nOil change brake pads tire rotation.\n")
+    notes[4].write_text("# Music\nGuitar strings tuning practice.\n")
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(notes))
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+
+    # Encoder with orthogonal axes per topic and zero vector for unknown/nonsense words.
+    axes = ["kidney", "filtration", "groceries", "tomatoes", "oil", "guitar"]
+
+    def ortho_enc(texts: list[str]):
+        mat = np.zeros((len(texts), len(axes)), dtype=np.float32)
+        for i, txt in enumerate(texts):
+            low = txt.lower()
+            for j, tok in enumerate(axes):
+                if tok in low:
+                    mat[i, j] = 1.0
+        return mat
+
+    # 1. Nonsense query WITH vector branch ON -> returns [] (never all 5 notes!)
+    res_nonsense = ask.word_search(
+        "zebra quantum telescope orbit calibration", ["p1"], limit=5, vec_encoder=ortho_enc
+    )
+    assert res_nonsense == []
+    assert ask._STAGE["hybrid_vec"]["used"] is True
+    assert ask._STAGE["hybrid_vec"]["top_k"] == 0
+
+    # 2. Specific query WITH vector branch ON -> returns ONLY n0.md (never 4 unrelated notes!)
+    res_real = ask.word_search("kidney filtration rate", ["p1"], limit=5, vec_encoder=ortho_enc)
+    assert [p for _, p, _ in res_real] == [str(notes[0])]
+
+    # 3. End-to-end ask.lookup in harness-only mode WITH vector branch ON -> OUTCOME: not-found, exit 1!
+    monkeypatch.setenv("SUPERJEV_HARNESS_ONLY", "1")
+    monkeypatch.setattr(ask, "memory", lambda r: {"status": "miss"} if r["action"] == "cached"
+                        else {"pointers": ["p1"]} if r["action"] == "panel"
+                        else {"status": "no-candidates"})
+    monkeypatch.setattr(ask, "judge_listwise", lambda q, pool: (None, None))
+    orig_ws = ask.word_search
+    monkeypatch.setattr(ask, "word_search", lambda *a, **k: orig_ws(*a, vec_encoder=ortho_enc, **k))
+    sdir = tmp_path / "state"
+    sdir.mkdir()
+    ask._RESULT.clear()
+    rc = ask.lookup("zebra quantum telescope orbit calibration", "me", sdir)
+    assert rc == 1 and ask._RESULT["outcome"] == "not-found" and not ask._RESULT["files"]
+
+
+def test_offline_only_model_loader_never_hits_network_and_fails_open(tmp_path, monkeypatch):
+    """Regression for Opus review Finding #3: an uncached model id fails open immediately
+    without attempting any network download."""
+    import types
+    fake_hf = types.SimpleNamespace(try_to_load_from_cache=lambda model_id, filename: None)
+    called_from_pretrained = []
+
+    class FakeStaticModel:
+        @staticmethod
+        def from_pretrained(path):
+            called_from_pretrained.append(path)
+            raise AssertionError("from_pretrained must not be called for uncached models")
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "model2vec", types.SimpleNamespace(StaticModel=FakeStaticModel))
+    with pytest.raises(FileNotFoundError, match="offline-only"):
+        hybrid_vec._resolve_local_model_dir("minishlab/not-cached-anywhere")
+
+    # End-to-end search_vector_docs fails open cleanly when model is not cached locally
+    monkeypatch.setattr(hybrid_vec, "_DEPS_AVAILABLE", True)
+    docs = {"/d/a.md": ("sig1", "alpha note")}
+    paths, tr = hybrid_vec.search_vector_docs("alpha", docs, model_id="minishlab/not-cached-anywhere")
+    assert paths == [] and tr["used"] is False and "FileNotFoundError" in tr["reason"]
+    assert called_from_pretrained == []
+
+
+@pytest.mark.real_toc
+def test_zoom_folder_scoring_handles_hybrid_rrf_scores_cleanly(tmp_path, monkeypatch):
+    """Regression for Opus review Finding #1 (zoom.py:317): RRF scores (~0.01-0.02) normalize
+    cleanly inside zoom.run and rank the matching folder first without breaking hit_paths."""
+    import zoom
+    folders = ["kidney", "garden"] + [f"topic{i:02d}" for i in range(zoom.KEEP_FOLDERS + 1)]
+    files = {}
+    corpus = {}
+    for name in folders:
+        d = tmp_path / name
+        d.mkdir()
+        for j in range(zoom.FOLDER_MIN_FILES):
+            p = d / f"note{j}.md"
+            p.write_text(f"# {name} {j}\nNotes about {name} entry {j}.\n")
+            corpus[str(p)] = ("p1", {"pass": True, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()})
+            if j == 0:
+                files[name] = p
+
+    read_text = lambda p: Path(p).read_text()  # noqa: E731
+    store = zoom.MemoryStore(corpus, read_text)
+    # Stubbed judge gives equal score 0.5 to every folder so zoom.py:317's normalized word score decides #1!
+    monkeypatch.setattr(zoom.toc_search, "score_items", lambda q, pages, *a, **k: {k_: 0.5 for k_ in pages})
+    hooks = {"read": read_text, "has_secret": lambda _t: False, "query_terms": ask.query_terms, "term_hits": ask.term_hits}
+    fa, fb = files["kidney"], files["garden"]
+    hits = [(0.02439, str(fa), "p1")]
+    word = {str(fa): 0.02439, str(fb): 0.005}
+    tfiles, _tparts, ttrace = zoom.run("kidney filtration rate", store, hits, hooks, word=word)
+    assert str(fa) in tfiles
+    top_folders = ttrace["folders"]["top"]
+    # Normalized word score: kidney gets 1.0, garden gets ~0.205, others 0.0 -> kidney ranks #1!
+    assert top_folders[0][0].endswith("kidney")
+    assert top_folders[0][3] == 1.0
+    assert top_folders[1][0].endswith("garden") and 0.15 < top_folders[1][3] < 0.25

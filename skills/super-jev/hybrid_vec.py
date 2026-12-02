@@ -33,6 +33,14 @@ RRF_K = 40
 W_LEX = 0.5
 W_VEC = 0.5
 VEC_TOP_K = 200
+# Minimum cosine similarity for a document to enter the vector candidate list.
+# Drops unrelated / zero-similarity documents so vector search never fabricates matches.
+VEC_MIN_COSINE = 0.25
+# Stricter cosine floor when the lexical branch found zero candidates at all (e.g. nonsense query).
+VEC_ALONE_MIN_COSINE = 0.45
+# Relative RRF floor for final read-slot selection (keeps top-1..10 single-branch rescues while
+# dropping weak single-branch tail noise).
+HYBRID_REL_FLOOR = 0.45
 CACHE_FILENAME = "hybrid-vec-blink8m.sqlite"
 CACHE_VERSION = 1
 
@@ -187,12 +195,31 @@ def rrf_fuse(
     return [(round(sc, 6), p) for p, sc in ranked[:limit]]
 
 
+def _resolve_local_model_dir(model_id: str) -> str:
+    """Resolve `model_id` strictly from a local directory or the local HuggingFace cache.
+
+    Never makes any network request during an ask: if the model snapshot is not already
+    present on disk, raises FileNotFoundError so callers fail open cleanly to lexical search.
+    """
+    local_dir = Path(model_id).expanduser()
+    if local_dir.is_dir():
+        return str(local_dir)
+    from huggingface_hub import try_to_load_from_cache
+    cached = try_to_load_from_cache(model_id, "model.safetensors")
+    if isinstance(cached, str) and Path(cached).is_file():
+        return str(Path(cached).parent)
+    raise FileNotFoundError(
+        f"model '{model_id}' not in local cache (offline-only; cache it locally or set SUPERJEV_HYBRID_MODEL)"
+    )
+
+
 def _load_model_encoder(model_id: str) -> Callable[[list[str]], object]:
-    """Lazily load and cache StaticModel.from_pretrained(model_id) as an encode callable."""
+    """Lazily load and cache StaticModel from local disk ONLY (zero network calls)."""
     model = _MODEL_CACHE.get(model_id)
     if model is None:
         from model2vec import StaticModel
-        model = StaticModel.from_pretrained(model_id)
+        local_dir = _resolve_local_model_dir(model_id)
+        model = StaticModel.from_pretrained(local_dir)
         _MODEL_CACHE[model_id] = model
     return model.encode
 
@@ -274,18 +301,26 @@ class VectorCache:
         return len(gone)
 
 
-def _rank_matrix(paths: list[str], mat, qv, top_k: int) -> list[str]:
+def _rank_matrix(paths: list[str], mat, qv, top_k: int, *, min_cosine: float = VEC_MIN_COSINE) -> list[str]:
     import numpy as np
     if not paths or mat.shape[0] == 0:
         return []
+    qnorm = float(np.linalg.norm(qv))
+    if qnorm <= 1e-12:
+        return []
     scores = mat @ qv
-    k_eff = min(top_k, len(paths))
-    if k_eff < len(paths):
-        top_idx = np.argpartition(-scores, k_eff - 1)[:k_eff]
-        # Deterministic tie-break: score descending, then path ascending.
-        ordered = sorted(top_idx.tolist(), key=lambda i: (-float(scores[i]), paths[i]))
+    eligible = np.flatnonzero(scores >= min_cosine)
+    if eligible.size == 0:
+        return []
+    k_eff = min(top_k, int(eligible.size))
+    if k_eff < int(eligible.size):
+        sub_scores = scores[eligible]
+        part = np.argpartition(-sub_scores, k_eff - 1)[:k_eff]
+        cand_idx = eligible[part].tolist()
     else:
-        ordered = sorted(range(len(paths)), key=lambda i: (-float(scores[i]), paths[i]))
+        cand_idx = eligible.tolist()
+    # Deterministic tie-break: score descending, then path ascending.
+    ordered = sorted(cand_idx, key=lambda i: (-float(scores[i]), paths[i]))
     return [paths[i] for i in ordered[:k_eff]]
 
 
@@ -296,6 +331,7 @@ def search_vector_docs(
     cache_path: Path | None = None,
     model_id: str | None = None,
     top_k: int = VEC_TOP_K,
+    min_cosine: float = VEC_MIN_COSINE,
     encoder: Callable[[list[str]], object] | None = None,
     prune_cache: bool = False,
     env=None,
@@ -380,13 +416,14 @@ def search_vector_docs(
         qv = _l2_normalize(np.asarray(q_raw, dtype=np.float32)[0])
         if qv.shape[0] != mat.shape[1]:
             raise ValueError(f"query dim {qv.shape[0]} != doc dim {mat.shape[1]}")
-        vec_paths = _rank_matrix(sorted_paths, mat, qv, top_k=top_k)
+        vec_paths = _rank_matrix(sorted_paths, mat, qv, top_k=top_k, min_cosine=min_cosine)
         return vec_paths, {
             "used": True,
             "model": mid,
             "docs": len(sorted_paths),
             "cache_hits": hits,
             "cache_misses": len(misses_paths),
+            "min_cosine": min_cosine,
             "top_k": len(vec_paths),
         }
     except Exception as e:
@@ -463,6 +500,7 @@ def search_index_sqlite(
     cache_path: Path | None = None,
     model_id: str | None = None,
     top_k: int = VEC_TOP_K,
+    min_cosine: float = VEC_MIN_COSINE,
     encoder: Callable[[list[str]], object] | None = None,
     home: Path | None = None,
     env=None,
@@ -600,13 +638,14 @@ def search_index_sqlite(
         qv = _l2_normalize(np.asarray(q_raw, dtype=np.float32)[0])
         if qv.shape[0] != mat.shape[1]:
             raise ValueError(f"query dim {qv.shape[0]} != doc dim {mat.shape[1]}")
-        vec_paths = _rank_matrix(eligible_paths, mat, qv, top_k=top_k)
+        vec_paths = _rank_matrix(eligible_paths, mat, qv, top_k=top_k, min_cosine=min_cosine)
         return vec_paths, ptr_by_path, {
             "used": True,
             "model": mid,
             "docs": len(eligible_paths),
             "cache_hits": hits,
             "cache_misses": len(miss_paths_valid),
+            "min_cosine": min_cosine,
             "top_k": len(vec_paths),
         }
     except Exception as e:

@@ -3336,9 +3336,11 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
 
     # Optional fail-open frozen hybrid vector branch (minishlab/blink-8M + RRF k=40, 0.5/0.5, NO post-RRF diversity cap).
     final_pool = lex_capped
+    used_hybrid = False
     if hybrid_vec.is_enabled(has_custom_encoder=vec_encoder is not None):
         ptr_by_path = {p: d[0] for p, d in docs.items()}
         vec_paths, vtrace = [], {"used": False, "reason": "skipped"}
+        min_cos = hybrid_vec.VEC_MIN_COSINE if lex_capped else hybrid_vec.VEC_ALONE_MIN_COSINE
         if vec_db is not None:
             local_set = set(fts["local"]) if fts else set()
             extra_vec_docs = {}
@@ -3357,6 +3359,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 extra_docs=extra_vec_docs,
                 cache_path=vec_cache_path,
                 top_k=hybrid_vec.VEC_TOP_K,
+                min_cosine=min_cos,
                 encoder=vec_encoder,
             )
             ptr_by_path.update(v_ptrs)
@@ -3371,6 +3374,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 question, mem_docs,
                 cache_path=vec_cache_path,
                 top_k=hybrid_vec.VEC_TOP_K,
+                min_cosine=min_cos,
                 encoder=vec_encoder,
             )
         _STAGE["hybrid_vec"] = vtrace
@@ -3387,6 +3391,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 fused_rows = ([r for r in fused_rows if r[1] in living_set]
                               + [r for r in fused_rows if r[1] not in living_set])
             final_pool = fused_rows
+            used_hybrid = True
             _STAGE["word"]["all"] = fused_rows
             _STAGE["word"]["ranked"] = fused_rows[:STAGE_LIST_CAP]
     else:
@@ -3397,12 +3402,13 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
 
     # Build-cycle run folders stay behind real notes that matched.
     runs = {d for d in {os.path.dirname(r[1]) for r in final_pool[:limit * 4]} if is_run_folder(d)}
-    if final_pool is lex_capped:
-        # Lexical-only path keeps the weak-match relative floor so passing mentions never steal read slots
-        # (e.g. q28: a passing mention in a long timeline behind a dedicated handout).
-        lead = next((r for r in final_pool if os.path.dirname(r[1]) not in runs), final_pool[0] if final_pool else None)
-        floor = min(lead[0], base_top) * FALLBACK_REL_FLOOR if lead else 0
-        final_pool = [r for r in final_pool if r[0] >= floor]
+    lead = next((r for r in final_pool if os.path.dirname(r[1]) not in runs), final_pool[0] if final_pool else None)
+    if lead:
+        if used_hybrid:
+            floor = lead[0] * hybrid_vec.HYBRID_REL_FLOOR
+        else:
+            floor = min(lead[0], base_top) * FALLBACK_REL_FLOOR
+        final_pool = [r for r in final_pool if r[0] >= floor or r[1] in living_set]
     return ([r for r in final_pool if os.path.dirname(r[1]) not in runs]
             + [r for r in final_pool if os.path.dirname(r[1]) in runs])[:limit]
 
