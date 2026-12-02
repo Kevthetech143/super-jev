@@ -5,7 +5,7 @@ external dependencies:
   - Conversational stopword filtering (with base-stopword fallback)
   - Lightweight general English suffix stemming
   - Discounted everyday English synonyms (exact/stem = 1.0, synonym TF = 0.45, cov = 0.65)
-  - Relaxed coverage gate (0.15) with soft coverage multiplier (0.30 + 0.70 * cov^0.75)
+  - Relaxed coverage gate (0.15) with soft coverage ramp on [0.15, 0.50) plateauing at 1.0 for >= 0.50
   - Domain-agnostic folder + series-pattern diversity cap (max_per_folder=4, max_per_series=2)
     applied inside the lexical branch ONLY (deferred, never dropped).
 """
@@ -22,6 +22,7 @@ SYN_COV_WEIGHT = 0.65
 SOFT_COV_BASE = 0.30
 SOFT_COV_SCALE = 0.70
 SOFT_COV_EXP = 0.75
+SOFT_COV_PLATEAU = 0.50
 DIV_MAX_PER_FOLDER = 4
 DIV_MAX_PER_SERIES = 2
 DIV_MIN_WINDOW = 25
@@ -245,9 +246,12 @@ def wide_term_variants(
 
 
 def soft_coverage_factor(coverage: float) -> float:
-    """Smoothly rewards higher query coverage without hard-dropping 0.15-0.49 partial matches."""
+    """Smoothly ramps partial matches (0.15..0.50) up to 1.0 without penalizing
+    focused documents that already cover >= 50% of query IDF."""
     cov = max(0.0, min(1.0, float(coverage)))
-    return SOFT_COV_BASE + SOFT_COV_SCALE * (cov ** SOFT_COV_EXP)
+    if cov >= SOFT_COV_PLATEAU:
+        return 1.0
+    return SOFT_COV_BASE + SOFT_COV_SCALE * ((cov / SOFT_COV_PLATEAU) ** SOFT_COV_EXP)
 
 
 def folder_series_keys(path: str, home: Path | None = None) -> tuple[str, str]:

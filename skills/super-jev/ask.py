@@ -1830,6 +1830,28 @@ def wide_query_terms(question: str) -> tuple:
               if a not in lexical_wide.BASE_STOPWORDS and b not in lexical_wide.BASE_STOPWORDS and len(a + b) >= 4}
     return terms, qwords, qfused
 
+
+def _fused_bigram_parents(question: str) -> dict:
+    """Map each adjacent fused compound bigram (`a + b`) to its constituent words `{a, b}` so
+    fused corpus spellings bridge to their parent query terms without inflating `total` IDF."""
+    raw = words(question.replace("'", "").replace("\u2019", ""))
+    out = {}
+    for a, b in zip(raw, raw[1:]):
+        if a not in lexical_wide.BASE_STOPWORDS and b not in lexical_wide.BASE_STOPWORDS and len(a + b) >= 4:
+            out.setdefault(a + b, set()).update((a, b))
+    return out
+
+
+def _merge_fused_variants(variants: dict, syn_variants: dict, found_bigrams, parents: dict) -> None:
+    """Attach present fused compound bigrams (`superjev`, `webpages`) as exact variants of their
+    constituent query terms without adding synthetic terms to the IDF coverage denominator."""
+    for bg in sorted(found_bigrams):
+        for parent in parents.get(bg, ()):
+            if parent in variants:
+                variants[parent].add(bg)
+                if parent in syn_variants:
+                    syn_variants[parent].discard(bg)
+
 def singular_of(t: str) -> str:
     """The singular of a plural-looking word ("taxes" -> "tax", "policies" -> "policy"), or "" when it is not one."""
     if len(t) > 4 and t.endswith("ies"):
@@ -2843,12 +2865,10 @@ def fts_pick(idx, question: str, pointers: list, who, out_of_scope_fn):
         return None, "no question words"
     try:
         who = sorted(who)
-        if qfused:
-            for bg in sorted(idx.fts_has_words(qfused)):
-                if bg not in terms:
-                    terms.append(bg)
         variants, syn_variants = idx.fts_wide_variants(
             terms, lexical_wide.GENERAL_SYNONYMS, lexical_wide.stem_word, singular_of)
+        if qfused:
+            _merge_fused_variants(variants, syn_variants, idx.fts_has_words(qfused), _fused_bigram_parents(question))
         df = {}
         for t in terms:
             tv = variants[t] | syn_variants[t]
@@ -3130,7 +3150,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
     Lexical branch:
       - Conversational stopword filtering (with base fallback) + suffix stemming + discounted
         everyday synonyms (0.45 TF, 0.65 coverage) + adjacent fused bigrams
-      - Relaxed coverage gate (0.15) with soft coverage multiplier (0.30 + 0.70 * cov^0.75)
+      - Relaxed coverage gate (0.15) with soft coverage ramp on [0.15, 0.50) plateauing at 1.0 for >= 0.50
       - BM25 per CONFIRM_CHUNK passage (best passage wins) + phrase + path/subword/date boosts
       - Domain-agnostic diversity cap (max_per_folder=4, max_per_series=2) inside lexical ONLY.
 
@@ -3209,16 +3229,16 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
         if local:
             lvocab = sorted(set().union(*(set(d[1]) | set(d[3]) for d in local.values())))
             lv, lsv = lexical_wide.wide_term_variants(terms, lvocab)
+            if qfused:
+                _merge_fused_variants(lv, lsv, qfused & set(lvocab), _fused_bigram_parents(question))
             for t in terms:
                 variants[t] |= lv[t]
-                syn_variants[t] |= (lsv[t] - variants[t])
+                syn_variants[t] = (syn_variants[t] | lsv[t]) - variants[t]
     else:
         vocab = sorted(set().union(*(set(d[1]) | set(d[3]) for d in docs.values())))
-        vset = set(vocab)
-        for bg in sorted(qfused):
-            if bg in vset and bg not in terms:
-                terms.append(bg)
         variants, syn_variants = lexical_wide.wide_term_variants(terms, vocab)
+        if qfused:
+            _merge_fused_variants(variants, syn_variants, qfused & set(vocab), _fused_bigram_parents(question))
 
     def tf_pair_of(c, h, k=1):
         exact_tf, syn_tf = {}, {}
