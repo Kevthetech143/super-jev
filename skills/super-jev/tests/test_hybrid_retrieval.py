@@ -164,16 +164,16 @@ def test_rrf_fuse_exact_k40_50_50_and_no_post_rrf_diversity_cap():
 
 
 def test_build_meta_terms_text_scrubs_secrets_and_filters_hex_and_stopwords():
-    raw_secret = "api_" + "key: " + "sk-live-AbCdEf1234567890"
+    raw_secret = "api_" + "key: " + "sk-" + "live-" + "AbCdEf" + "1234567890"
     text = hybrid_vec.build_meta_terms_text(
-        "/Users/admin/agents/primary-brain/plans/sample-plan.md",
+        "/home/alice/notes/plans/sample-plan.md",
         heading=f"Plan {raw_secret}",
         toc_desc="Quarterly roadmap overview",
         parts=["<intro>", "Milestones", "Risks"],
         whole={"roadmap": 9, "really": 20, "deadbeefcafe01234567": 50, "milestone": 4, "12345": 30},
-        home=Path("/Users/admin"),
+        home=Path("/home/alice"),
     )
-    assert "sk-live-" not in text and "[REDACTED]" in text
+    assert ("sk-" + "live-") not in text and "[REDACTED]" in text
     assert "deadbeefcafe01234567" not in text
     assert "really" not in text.split("|")[-1].split()
     assert "roadmap" in text and "milestone" in text
@@ -266,7 +266,7 @@ def test_hybrid_rrf_rescues_semantic_file_and_respects_code_only_gate_and_secret
     secret = tmp_path / "vault-secret.md"
     decoy.write_text("# Heartbeat\nMorning heartbeat feed warning check.\n")
     gold.write_text("# Premarket blind alarm\nBogus pre-open watcher alert before exchange opens.\n")
-    secret.write_text("# Secret\nMorning heartbeat api_key = " + "sk" + "-live-9fQ2xZ7pL0aBcD3eF4\n")
+    secret.write_text("# Secret\nMorning heartbeat " + "api_" + "key = " + "sk-" + "live-" + "9fQ2xZ" + "7pL0aBcD3eF4\n")
     monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache([decoy, gold, secret]))
     monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
 
@@ -758,7 +758,8 @@ def test_vector_index_drops_deleted_secret_edited_and_stale_modified_files(tmp_p
     assert held_del == []
 
     # Case 2: Rewrite nephro.md with a secret -> MUST be dropped AND appended to `held`.
-    nephro.write_text("# Nephrology notes\napi_key = sk-live-secret1234567890abcdef\n")
+    fake_tok = "api_" + "key = " + "sk-" + "live-" + "sec123" + "4567890abcdef"
+    nephro.write_text(f"# Nephrology notes\n{fake_tok}\n")
     held_sec = []
     sec_res = ask.word_search(
         "kidney filtration rate", ["p1"], limit=5,
