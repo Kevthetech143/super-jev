@@ -783,3 +783,61 @@ def test_vector_index_drops_deleted_secret_edited_and_stale_modified_files(tmp_p
     assert held_edit == []
     assert str(nephro) in ask._STAGE["word_changed"]
     idx.close()
+
+
+def test_harness_only_code_only_gate_blocks_zero_word_vector_only_hit(tmp_path, monkeypatch, capsys):
+    """Regression for Opus review Round 7 Finding #1 & #2:
+    In harness-only (no-judge) mode, when lexical search finds zero files (pcover == {}) and
+    hybrid vector search returns a vector-only hit, code_only_gate MUST still fire and return
+    not-found (exit 1) rather than falsely claiming '(word match, no judge check)'."""
+    kidney = tmp_path / "kidney.md"
+    kidney.write_text("# Kidney labs\nEstimated eGFR 92 mL/min.\n")
+    garden = tmp_path / "garden.md"
+    garden.write_text("# Garden\nWater tomatoes every morning.\n")
+    groceries = tmp_path / "groceries.md"
+    groceries.write_text("# Groceries\nApples bananas oats.\n")
+    files = [kidney, garden, groceries]
+
+    monkeypatch.setenv("SUPERJEV_HARNESS_ONLY", "1")
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+    monkeypatch.setenv("SUPERJEV_INDEX", "0")
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(files))
+    monkeypatch.setattr(
+        ask, "memory",
+        lambda r: {"status": "miss"} if r["action"] == "cached" else
+                  {"pointers": ["p1"]} if r["action"] == "panel" else
+                  {"status": "no-candidates"},
+    )
+    monkeypatch.setattr(ask, "judge_listwise", lambda q, pool: (None, None))
+    monkeypatch.setattr(hybrid_vec, "is_enabled", lambda *a, **k: True)
+
+    def _stub_enc(texts):
+        rows = []
+        for t in texts:
+            tl = t.lower()
+            if "nephron" in tl or "kidney" in tl or "egfr" in tl:
+                rows.append([1.0, 0.0])
+            else:
+                rows.append([0.0, 1.0])
+        return np.array(rows, dtype=np.float32)
+
+    monkeypatch.setattr(hybrid_vec, "_load_model_encoder", lambda model_id=None: _stub_enc)
+
+    sdir = tmp_path / "state"
+    sdir.mkdir(exist_ok=True)
+    ask._RESULT.clear()
+    rc = ask.lookup("how are my nephrons doing", "me", sdir)
+    assert rc == 1
+    assert ask._RESULT["outcome"] == "not-found"
+    assert not ask._RESULT["files"]
+    assert ask._STAGE["hybrid_vec"]["used"] is True
+    assert ask._STAGE["word"]["passed_coverage"] == 0
+    assert ask._STAGE["word"]["pcover"] == {}
+    assert str(kidney) in (ask._STAGE.get("code_only_gate") or [])
+
+    # Also confirm trace_show prints the live FALLBACK_MIN_COVERAGE percentage (15%), not stale 50%.
+    capsys.readouterr()
+    assert ask.trace_show(sdir, "last") == 0
+    trace_out = capsys.readouterr().out
+    assert "covering>=15%=" in trace_out
+    assert "covering>=50%=" not in trace_out

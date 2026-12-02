@@ -534,7 +534,7 @@ def trace_show(sdir: Path, which: str) -> int:
         print(f"  benched: {b}")
     w = st.get("word_search") or {}
     print(f"3 word search terms={w.get('terms')} files={w.get('files_searched')} "
-          f"covering>=50%={w.get('passed_coverage')} hits={WORD_HITS}:")
+          f"covering>={round(FALLBACK_MIN_COVERAGE * 100)}%={w.get('passed_coverage')} hits={WORD_HITS}:")
     edited = set(w.get("changed_since_connect") or [])
     for i, f in enumerate(w.get("top", []), 1):
         mark = " (edited since connect: current text)" if f["path"] in edited else ""
@@ -4508,7 +4508,8 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
                                     "terms": wsearch.get("terms"), "dfs": wsearch.get("dfs"), "idf": wsearch.get("idf"),
                                     "lead_missing": (wsearch.get("miss") or {}).get(lead)}
         floor = HARNESS_PASSAGE_COVER if _STAGE.get("harness_only") else CODE_ONLY_PASSAGE_COVER
-        if pc and pc.get(lead, 0) < floor and hc.get(lead, 0) < CODE_ONLY_HEAD_COVER:
+        has_word_cover = bool(pc) or ("pcover" in wsearch and bool((_STAGE.get("hybrid_vec") or {}).get("used")))
+        if has_word_cover and pc.get(lead, 0) < floor and hc.get(lead, 0) < CODE_ONLY_HEAD_COVER:
             _STAGE["code_only_gate"] = [p for _s, p, _ptr in top]
             top = []
     if top and _STAGE.get("harness_only") and (lurl := os.environ.get("SUPERJEV_LOCAL_CHECK_URL")):
