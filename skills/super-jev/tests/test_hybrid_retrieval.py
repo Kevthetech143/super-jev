@@ -504,3 +504,38 @@ def test_vector_search_excludes_stale_untrusted_pointers_and_unreviewed_files(tm
     )
     assert [p for _, p, _ in res] == [str(p1_file)]
     idx.close()
+
+
+def test_distinguishing_qualifiers_not_dropped_as_stopwords(tmp_path, monkeypatch):
+    """Regression for Opus review Round 3 Finding #1: qualifiers like old/new/work/first/last
+    must stay searchable so they tell notes apart instead of ranking the wrong file first."""
+    notes = {
+        "old-phone.md": "# Old phone\nMy old phone number was 555-0101.\n",
+        "new-phone.md": "# New phone\nMy new phone number is 555-0199.\n",
+        "work-address.md": "# Work address\nMy work address is 100 Pine Street.\n",
+        "home-address.md": "# Home address\nMy home address is 42 Maple Avenue.\n",
+        "first-car.md": "# First car\nMy first car was a blue sedan.\n",
+        "last-car.md": "# Last car\nMy last car was a silver wagon.\n",
+        "other-a.md": "# Groceries\nMilk eggs bread.\n",
+        "other-b.md": "# Garden\nTomatoes and basil.\n",
+    }
+    paths = {}
+    for name, text in notes.items():
+        p = tmp_path / name
+        p.write_text(text)
+        paths[name] = p
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(list(paths.values())))
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+
+    for qualifier in ("old", "new", "first", "last", "next", "work", "today", "back", "down", "real", "best", "good", "better", "big", "small"):
+        assert qualifier not in lexical_wide.CONVERSATIONAL_STOPWORDS
+
+    for q, want_name, unwanted_name in [
+        ("what was my old phone number", "old-phone.md", "new-phone.md"),
+        ("what is my work address", "work-address.md", "home-address.md"),
+        ("what was my first car", "first-car.md", "last-car.md"),
+        ("what was my last car", "last-car.md", "first-car.md"),
+    ]:
+        got = [Path(p).name for _, p, _ in ask.word_search(q, ["p1"])]
+        assert got and got[0] == want_name, (q, got)
+        assert unwanted_name not in got, (q, got)

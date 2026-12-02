@@ -49,6 +49,8 @@ export const BASE_STOPWORDS: ReadonlySet<string> = new Set([
   'fue', 'muy', 'pero', 'tiene', 'tengo'
 ]);
 
+// Pure discourse/conversational filler words (distinguishing qualifiers such as
+// old/new/first/last/next/work/today/back/down/real/best/good/better/big/small are kept).
 export const CONVERSATIONAL_STOPWORDS: ReadonlySet<string> = new Set([
   ...BASE_STOPWORDS,
   'yet', 'too', 'also', 'even', 'very', 'more', 'most', 'really', 'actually', 'already',
@@ -59,13 +61,11 @@ export const CONVERSATIONAL_STOPWORDS: ReadonlySet<string> = new Set([
   'everything', 'nothing', 'way', 'one', 'two', 'let', 'lets', 'make', 'made', 'done',
   'doing', 'using', 'used', 'use', 'go', 'going', 'went', 'come', 'came', 'see', 'look',
   'looks', 'looking', 'say', 'said', 'says', 'want', 'wanted', 'trying', 'try', 'think',
-  'thought', 'find', 'found', 'keep', 'keeps', 'take', 'give', 'given', 'put', 'work',
+  'thought', 'find', 'found', 'keep', 'keeps', 'take', 'give', 'given', 'put',
   'weve', 'youve', 'theyve', 'thats', 'theres', 'heres', 'doesnt', 'didnt', 'cant',
   'wont', 'couldnt', 'wouldnt', 'shouldnt', 'isnt', 'arent', 'wasnt', 'werent',
   'currently', 'basically', 'simply', 'easily', 'theoretically', 'curious', 'understand',
-  'walk', 'left', 'able', 'good', 'better', 'best', 'new', 'old', 'big', 'small', 'real',
-  'mean', 'meant', 'guess', 'forgot', 'ahead', 'back', 'off', 'down', 'first', 'last',
-  'next', 'today'
+  'walk', 'left', 'able', 'mean', 'meant', 'guess', 'forgot', 'ahead', 'off'
 ]);
 
 export const GENERAL_SYNONYMS: Readonly<Record<string, readonly string[]>> = {

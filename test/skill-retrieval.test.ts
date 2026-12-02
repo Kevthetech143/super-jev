@@ -10,6 +10,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  CONVERSATIONAL_STOPWORDS,
   charTrigrams,
   closeMatches,
   extractSkillLocalMeta,
@@ -191,4 +192,16 @@ test('widened_skills respects context turns and is deterministic', () => {
   assert.equal(a[0].id, 'pdf-editor');
   assert.deepEqual(a.map(s => s.id), b.map(s => s.id));
   assert.deepEqual(extractWords('Café naïve 2026'), ['cafe', 'naive', '2026']);
+});
+
+test('distinguishing qualifiers are preserved and not stripped as conversational filler', () => {
+  for (const w of ['old', 'new', 'first', 'last', 'next', 'work', 'today', 'back', 'down', 'real', 'best', 'good', 'better', 'big', 'small']) {
+    assert.equal(CONVERSATIONAL_STOPWORDS.has(w), false, `${w} must not be a stopword`);
+  }
+  const skills: IndexableSkill[] = [
+    { id: 'old-backup', name: 'old-backup', path: '/r/old-backup/SKILL.md', description: 'Restore an old backup archive.' },
+    { id: 'new-backup', name: 'new-backup', path: '/r/new-backup/SKILL.md', description: 'Create a new backup snapshot.' }
+  ];
+  assert.equal(scoreSkillsWidened(skills, 'restore my old backup', [], 2)[0].id, 'old-backup');
+  assert.equal(scoreSkillsWidened(skills, 'create a new backup', [], 2)[0].id, 'new-backup');
 });

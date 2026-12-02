@@ -1001,7 +1001,7 @@ POSSIBLE_NOTE = "  (possible: on topic, answer not confirmed; read the file befo
 # principal's reviewed files (prepare-cache entries whose sha256 still matches) are
 # searched locally for the question's words (typo-tolerant). Its best WORD_HITS files are
 # the zoom's safety net (kept at every level) and, when the zoom fails, the whole read list.
-WORD_HITS, FALLBACK_MIN_COVERAGE, FALLBACK_REL_FLOOR = 5, 0.5, 0.55
+WORD_HITS, FALLBACK_MIN_COVERAGE, FALLBACK_REL_FLOOR = 5, lexical_wide.WIDE_MIN_COVERAGE, 0.55
 # Without a judge, a word-search file is offered only when the question's words sit together in one of its passages
 # (share of the question's weighted words) or its name, heading and description carry most of them.
 CODE_ONLY_PASSAGE_COVER, CODE_ONLY_HEAD_COVER = 0.6, 0.5
@@ -2222,10 +2222,10 @@ def refresh_would_admit(path: str, ptr: str) -> bool:
         return False
     return not any(x.casefold() in prepare_bulk.SKIP_PARTS or x.startswith(".") for x in rp.relative_to(base).parts)
 
-PHRASE_WEIGHT = 0.7
+PHRASE_WEIGHT = 1.0
 # A question word in the file's own name or folder ("medications/current.md") says what the file is about: in the
-# passage scores those words saturate (every file of a set shares them). It adds its idf once, beside the best passage.
-NAME_WEIGHT = 1.0
+# passage scores those words saturate (every file of a set shares them). Widened retrieval weights name/folder 2x.
+NAME_WEIGHT = 2.0
 MONTHS = {m: i + 1 for i, m in enumerate(("january", "february", "march", "april", "may", "june", "july", "august",
                                           "september", "october", "november", "december"))}
 MONTHS.update({m[:3]: i for m, i in list(MONTHS.items())})
@@ -3269,7 +3269,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 covered_idf += lexical_wide.SYN_COV_WEIGHT * idf[t]
         coverage = covered_idf / total
         doc_cover[path] = coverage
-        if coverage < lexical_wide.WIDE_MIN_COVERAGE:
+        if coverage < FALLBACK_MIN_COVERAGE:
             continue
         best_bm25 = 0.0
         best_pcov = 0.0
@@ -3287,7 +3287,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             if qpairs and pairs:
                 for a, b in qpairs:
                     if f"{a[:4]} {b[:4]}" in pairs:
-                        s += 0.5 * (idf[a] + idf[b])
+                        s += PHRASE_WEIGHT * (idf[a] + idf[b]) / 2
             p_cov = p_cov_idf / total
             if (s, p_cov) > (best_bm25, best_pcov):
                 best_bm25, best_pcov = s, p_cov
@@ -3300,16 +3300,16 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             for syn in lexical_wide.GENERAL_SYNONYMS.get(t, ()):
                 pforms |= lexical_wide.stem_plural_forms(syn)
             if pforms & (name | folder):
-                name_bonus += 2.0 * idf[t]
+                name_bonus += NAME_WEIGHT * idf[t]
             elif pforms & above:
-                name_bonus += 1.0 * idf[t]
+                name_bonus += 0.5 * NAME_WEIGHT * idf[t]
             elif len(t) >= 4 and any(t[:4] in nw or nw in t for nw in name if len(nw) >= 4):
-                name_bonus += 0.75 * idf[t]
+                name_bonus += 0.375 * NAME_WEIGHT * idf[t]
         if qfused and (qfused & fused_head):
-            name_bonus += 2.0 * top_idf
+            name_bonus += NAME_WEIGHT * top_idf
         agree = dates_agree(asked, name_dates(path))
         if agree is not None:
-            name_bonus += top_idf * (2.0 if agree else -1.5)
+            name_bonus += NAME_WEIGHT * top_idf * (1.0 if agree else -0.75)
         score = (best_bm25 + name_bonus) * lexical_wide.soft_coverage_factor(coverage)
         scored.append((round(score, 4), path, ptr, living))
     base_top = max((x[0] for x in scored), default=0)

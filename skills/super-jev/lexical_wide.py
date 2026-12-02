@@ -42,7 +42,9 @@ BASE_STOPWORDS = frozenset({
     "fue", "muy", "pero", "tiene", "tengo",
 })
 
-# Conversational / functional filler words common in voice transcripts & chat questions.
+# Pure discourse/conversational filler words common in voice transcripts & chat questions.
+# Distinguishing qualifiers (old/new/first/last/next/work/today/back/down/real/best/good/better/big/small)
+# are deliberately NOT stripped so queries like "old phone" or "work address" keep their signal.
 # Kept separate from ask.QUERY_STOPWORDS so WORD_INDEX_VERSION / FTS_VERSION stay stable.
 CONVERSATIONAL_STOPWORDS = BASE_STOPWORDS | frozenset({
     "yet", "too", "also", "even", "very", "more", "most", "really", "actually", "already",
@@ -53,13 +55,11 @@ CONVERSATIONAL_STOPWORDS = BASE_STOPWORDS | frozenset({
     "everything", "nothing", "way", "one", "two", "let", "lets", "make", "made", "done",
     "doing", "using", "used", "use", "go", "going", "went", "come", "came", "see", "look",
     "looks", "looking", "say", "said", "says", "want", "wanted", "trying", "try", "think",
-    "thought", "find", "found", "keep", "keeps", "take", "give", "given", "put", "work",
+    "thought", "find", "found", "keep", "keeps", "take", "give", "given", "put",
     "weve", "youve", "theyve", "thats", "theres", "heres", "doesnt", "didnt", "cant",
     "wont", "couldnt", "wouldnt", "shouldnt", "isnt", "arent", "wasnt", "werent",
     "currently", "basically", "simply", "easily", "theoretically", "curious", "understand",
-    "walk", "left", "able", "good", "better", "best", "new", "old", "big", "small", "real",
-    "mean", "meant", "guess", "forgot", "ahead", "back", "off", "down", "first", "last",
-    "next", "today",
+    "walk", "left", "able", "mean", "meant", "guess", "forgot", "ahead", "off",
 })
 
 # Everyday English synonyms plus Super Jev's existing SYNONYMS pairs (e.g. rebalance/holdings -> watchlist).
