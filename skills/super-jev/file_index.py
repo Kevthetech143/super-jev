@@ -644,6 +644,55 @@ class FileIndex:
                 out[t].add(one)
         return out
 
+    def fts_has_words(self, words_set) -> set:
+        """Return the subset of `words_set` present in the stored FTS vocabulary."""
+        items = sorted({w for w in words_set if w})
+        if not items:
+            return set()
+        found = set()
+        for i in range(0, len(items), 500):
+            chunk = items[i:i + 500]
+            found.update(r[0] for r in self.db.execute(
+                f"SELECT word FROM fvocab WHERE word IN ({','.join('?' * len(chunk))})", chunk))
+        return found
+
+    def fts_wide_variants(self, terms, synonyms, stem_fn=None, singular_fn=None) -> tuple:
+        """Widened vocabulary variants split into (exact_stem_variants, discounted_synonym_variants),
+        without scanning the full vocabulary (uses vbigram and fvocab range index)."""
+        import difflib
+        exact_out, syn_out = {}, {}
+        for t in terms:
+            v = set()
+            if self.db.execute("SELECT 1 FROM fvocab WHERE word=?", (t,)).fetchone():
+                v.add(t)
+            if len(t) > 3:
+                grams = list({t[i:i + 2] for i in range(len(t) - 1)})
+                pool = sorted({r[0] for r in self.db.execute(
+                    f"SELECT word FROM vbigram WHERE bg IN ({','.join('?' * len(grams))})", grams)})
+                v |= set(difflib.get_close_matches(t, pool, n=3, cutoff=0.80))
+            stem = t[:5] if len(t) > 5 else t
+            lim = 99 if len(t) > 5 else 2
+            v |= {w for (w,) in self.db.execute("SELECT word FROM fvocab WHERE word>=? AND word<?", (stem, stem + "\U0010ffff"))
+                  if len(w) - len(t) <= lim}
+            one = singular_fn(t) if singular_fn else ""
+            if one and self.db.execute("SELECT 1 FROM fvocab WHERE word=?", (one,)).fetchone():
+                v.add(one)
+            st = stem_fn(t) if stem_fn else ""
+            if st and st != t:
+                if self.db.execute("SELECT 1 FROM fvocab WHERE word=?", (st,)).fetchone():
+                    v.add(st)
+                if len(st) >= 4:
+                    v |= {w for (w,) in self.db.execute("SELECT word FROM fvocab WHERE word>=? AND word<?", (st, st + "\U0010ffff"))
+                          if len(w) - len(st) <= 3}
+            sv = set()
+            for src in (t, st) if st else (t,):
+                for x in synonyms.get(src, ()):
+                    if x not in v and self.db.execute("SELECT 1 FROM fvocab WHERE word=?", (x,)).fetchone():
+                        sv.add(x)
+            exact_out[t] = v
+            syn_out[t] = sv
+        return exact_out, syn_out
+
     @staticmethod
     def _scope(pointers, who):
         sql, a = f" AND m.pointer IN ({','.join('?' * len(pointers))})", list(pointers)

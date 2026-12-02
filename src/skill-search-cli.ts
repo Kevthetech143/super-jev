@@ -52,9 +52,10 @@ import { PICKER_TOP_N, pickSkill } from './picker.ts';
 import { extractDescription } from './catalog-build-cli.ts';
 import {
   DEFAULT_CONTEXT_TURNS, DEFAULT_FETCH_FLOOR, DEFAULT_FETCH_MARGIN,
-  applyNoneGate, prefilterCatalog, runFetch, tokenize,
+  applyNoneGate, runFetch, tokenize,
   type FetchCatalogEntry
 } from './enhance/fetch.ts';
+import { extractSkillLocalMeta, scoreSkillsWidened, type SkillLocalMeta } from './skill-retrieval.ts';
 import type { Evaluator } from './types.ts';
 
 class CliError extends Error {}
@@ -95,7 +96,7 @@ export type SkillSearchResult = {
   model?: string;
   usage?: SkillSearchUsage;
 };
-export type SkillEntry = { id: string; name: string; path: string; description: string };
+export type SkillEntry = { id: string; name: string; path: string; description: string; localMeta?: SkillLocalMeta };
 export type SkillSearchDiagnostics = {
   rootsScanned: number;
   skillsFound: number;
@@ -201,7 +202,8 @@ export async function scanSkillRoots(roots: string[]): Promise<{ skills: SkillEn
         id: name,
         name,
         path: skillFile,
-        description: description.length > DESCRIPTION_CAP ? description.slice(0, DESCRIPTION_CAP) : description
+        description: description.length > DESCRIPTION_CAP ? description.slice(0, DESCRIPTION_CAP) : description,
+        localMeta: extractSkillLocalMeta(source, description)
       });
     }
   }
@@ -297,16 +299,9 @@ function toFetchEntries(skills: SkillEntry[]): FetchCatalogEntry[] {
   }));
 }
 
-/** Local top-N by the shared BM25-lite scorer, names indexed. Deterministic. */
+/** Local top-N by widened lexical BM25 (stemming, synonyms, bigrams, typo recovery). Deterministic. */
 export function scoreLocal(skills: SkillEntry[], request: string, context: string[], topN: number): SkillEntry[] {
-  const entries = toFetchEntries(skills);
-  const { kept, scores } = prefilterCatalog(entries, request, topN, { context });
-  const order = new Map(kept.map((e, i) => [e.id, i]));
-  const byId = new Map(skills.map(s => [s.id, s]));
-  return kept
-    .map(e => ({ skill: byId.get(e.id)!, score: scores[e.id] ?? 0, order: order.get(e.id)! }))
-    .sort((a, b) => b.score - a.score || a.order - b.order)
-    .map(r => r.skill);
+  return scoreSkillsWidened(skills, request, context, topN);
 }
 
 function zeroUsage(): SkillSearchUsage {
@@ -362,12 +357,13 @@ export async function runSkillSearch(options: SkillSearchOptions): Promise<{ res
       diagnostics
     };
   }
-  const localTop = scoreLocal(skills, request, context, LOCAL_NARROW_N).slice(0, JUDGE_TOP_K).map(toCandidate);
+  const narrowed = scoreLocal(skills, request, context, LOCAL_NARROW_N);
+  const localTop = narrowed.slice(0, JUDGE_TOP_K).map(toCandidate);
   // 4. Local-only: never call the judge.
   if (options.localOnly) {
     return { result: { status: 'suggestions', candidates: localTop, source: 'local', metadataSkipped: skipped, duplicateCount: duplicates }, diagnostics };
   }
-  // 5a. Local picker (profile kind "picker"): BM25 top 10 -> one skill or none. Any failure (mini down,
+  // 5a. Local picker (profile kind "picker"): widened lexical top 10 -> one skill or none. Any failure (mini down,
   //     timeout, bad reply) is the same clearly-marked local fallback; never no_match, never a throw.
   const env = options.env ?? process.env;
   let profile;
@@ -381,7 +377,7 @@ export async function runSkillSearch(options: SkillSearchOptions): Promise<{ res
     };
   }
   if (profile.kind === 'picker' && !options.transport) {
-    const top = scoreLocal(skills, request, context, PICKER_TOP_N);
+    const top = narrowed.slice(0, PICKER_TOP_N);
     try {
       const { pick, model } = await pickSkill(profile, request, top, { fetch: options.pickerFetch, timeoutMs: options.timeoutMs, env });
       const usage: SkillSearchUsage = { ...zeroUsage(), calls: 1 };
@@ -420,7 +416,7 @@ export async function runSkillSearch(options: SkillSearchOptions): Promise<{ res
   let usage: SkillSearchUsage = zeroUsage();
   try {
     const transport: Evaluator = options.transport ?? getJudge(apiKey ? { apiKey } : {});
-    const run = await runFetch(toFetchEntries(skills), request, {
+    const run = await runFetch(toFetchEntries(narrowed), request, {
       context,
       k: JUDGE_TOP_K,
       prefilter: LOCAL_NARROW_N,
