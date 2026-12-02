@@ -4502,16 +4502,41 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
         # alone. A best file whose passages and head do not carry the question's words is no answer: say not found.
         wsearch = _STAGE.get("word") or {}
         pc, hc = wsearch.get("pcover") or {}, wsearch.get("hcover") or {}
-        lead = top[0][1]  # the file a caller reads first must vouch for itself
-        if _STAGE.get("harness_only"):
-            _STAGE["cover_gate"] = {"lead": lead, "pcover": round(pc.get(lead, 0), 3), "hcover": round(hc.get(lead, 0), 3),
-                                    "terms": wsearch.get("terms"), "dfs": wsearch.get("dfs"), "idf": wsearch.get("idf"),
-                                    "lead_missing": (wsearch.get("miss") or {}).get(lead)}
         floor = HARNESS_PASSAGE_COVER if _STAGE.get("harness_only") else CODE_ONLY_PASSAGE_COVER
-        has_word_cover = bool(pc) or ("pcover" in wsearch and bool((_STAGE.get("hybrid_vec") or {}).get("used")))
-        if has_word_cover and pc.get(lead, 0) < floor and hc.get(lead, 0) < CODE_ONLY_HEAD_COVER:
-            _STAGE["code_only_gate"] = [p for _s, p, _ptr in top]
-            top = []
+        hybrid_used = bool((_STAGE.get("hybrid_vec") or {}).get("used"))
+        has_word_cover = bool(pc) or ("pcover" in wsearch and hybrid_used)
+        if has_word_cover and hybrid_used:
+            # Hybrid fusion can place a semantic-only hit ahead of a word-corroborated match.
+            # Require at least one corroborated file in `top`, and promote the best corroborated
+            # file to lead #1 without dropping semantic rescues behind it.
+            corrob = [i for i, (_s, p, _ptr) in enumerate(top)
+                      if pc.get(p, 0) >= floor or hc.get(p, 0) >= CODE_ONLY_HEAD_COVER]
+            if not corrob:
+                lead = top[0][1]
+                if _STAGE.get("harness_only"):
+                    _STAGE["cover_gate"] = {"lead": lead, "pcover": round(pc.get(lead, 0), 3), "hcover": round(hc.get(lead, 0), 3),
+                                            "terms": wsearch.get("terms"), "dfs": wsearch.get("dfs"), "idf": wsearch.get("idf"),
+                                            "lead_missing": (wsearch.get("miss") or {}).get(lead)}
+                _STAGE["code_only_gate"] = [p for _s, p, _ptr in top]
+                top = []
+            else:
+                if corrob[0] != 0:
+                    idx0 = corrob[0]
+                    top = [top[idx0]] + top[:idx0] + top[idx0 + 1:]
+                lead = top[0][1]
+                if _STAGE.get("harness_only"):
+                    _STAGE["cover_gate"] = {"lead": lead, "pcover": round(pc.get(lead, 0), 3), "hcover": round(hc.get(lead, 0), 3),
+                                            "terms": wsearch.get("terms"), "dfs": wsearch.get("dfs"), "idf": wsearch.get("idf"),
+                                            "lead_missing": (wsearch.get("miss") or {}).get(lead)}
+        else:
+            lead = top[0][1]  # the file a caller reads first must vouch for itself
+            if _STAGE.get("harness_only"):
+                _STAGE["cover_gate"] = {"lead": lead, "pcover": round(pc.get(lead, 0), 3), "hcover": round(hc.get(lead, 0), 3),
+                                        "terms": wsearch.get("terms"), "dfs": wsearch.get("dfs"), "idf": wsearch.get("idf"),
+                                        "lead_missing": (wsearch.get("miss") or {}).get(lead)}
+            if pc and pc.get(lead, 0) < floor and hc.get(lead, 0) < CODE_ONLY_HEAD_COVER:
+                _STAGE["code_only_gate"] = [p for _s, p, _ptr in top]
+                top = []
     if top and _STAGE.get("harness_only") and (lurl := os.environ.get("SUPERJEV_LOCAL_CHECK_URL")):
         # Words alone cannot tell a note on the topic from one that states the fact. A small local model reads the top
         # files' best passages. It only ANNOTATES (answer line, or none found): no file is dropped or reordered (a

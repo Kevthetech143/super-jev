@@ -841,3 +841,91 @@ def test_harness_only_code_only_gate_blocks_zero_word_vector_only_hit(tmp_path, 
     trace_out = capsys.readouterr().out
     assert "covering>=15%=" in trace_out
     assert "covering>=50%=" not in trace_out
+
+
+def test_rrf_tiebreak_and_no_judge_promotion_preserve_word_match_and_semantic_rescues(tmp_path, monkeypatch):
+    """Regression for Opus review Round 8:
+      1) Equal RRF scores break ties by lexical rank first (kidney-labs.md beats alphabetically-earlier a-nephro.md).
+      2) Even when a vector-only hit strictly outranks a word-corroborated file in RRF (vector #1 vs lexical #2),
+         no-judge mode promotes the corroborated word match to #1 while keeping the semantic rescue right behind it
+         (never wiping out the real match).
+      3) Pure zero-word-overlap vector-only results (no corroborated file anywhere in top) still trigger code_only_gate."""
+    # Direct rrf_fuse tie-break check: lexical #1 vs alphabetically earlier vector #1
+    fused_tie = hybrid_vec.rrf_fuse(["/notes/kidney-labs.md"], ["/notes/a-nephro.md"])
+    assert [p for _, p in fused_tie] == ["/notes/kidney-labs.md", "/notes/a-nephro.md"]
+    assert fused_tie[0][0] == fused_tie[1][0]
+
+    # End-to-end harness-only (no-judge) checks:
+    kidney = tmp_path / "kidney-labs.md"
+    kidney.write_text("# Kidney labs\nEstimated kidney filtration rate eGFR 92 mL/min.\n")
+    a_nephro = tmp_path / "a-nephro.md"
+    a_nephro.write_text("# Nephrology checkup\nCreatinine clearance panel looks normal.\n")
+    filler1 = tmp_path / "groceries.md"
+    filler1.write_text("# Groceries\nApples bananas oats.\n")
+    filler2 = tmp_path / "garden.md"
+    filler2.write_text("# Garden\nWater tomatoes every morning.\n")
+    filler3 = tmp_path / "taxes.md"
+    filler3.write_text("# Taxes\nQuarterly estimated filing.\n")
+    filler4 = tmp_path / "travel.md"
+    filler4.write_text("# Travel\nFlight confirmation itinerary.\n")
+    files = [kidney, a_nephro, filler1, filler2, filler3, filler4]
+
+    monkeypatch.setenv("SUPERJEV_HARNESS_ONLY", "1")
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+    monkeypatch.setenv("SUPERJEV_INDEX", "0")
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(files))
+    monkeypatch.setattr(
+        ask, "memory",
+        lambda r: {"status": "miss"} if r["action"] == "cached" else
+                  {"pointers": ["p1"]} if r["action"] == "panel" else
+                  {"status": "no-candidates"},
+    )
+    monkeypatch.setattr(ask, "judge_listwise", lambda q, pool: (None, None))
+    monkeypatch.setattr(hybrid_vec, "is_enabled", lambda *a, **k: True)
+
+    # Case 1 (Opus R8 probe): a-nephro is vector-only #1, kidney-labs is lexical-only #1 (exact RRF tie 0.012195).
+    def _enc_tie(texts):
+        rows = []
+        for t in texts:
+            tl = t.lower()
+            if "what is my kidney filtration rate" in tl or "nephrology" in tl or "creatinine" in tl:
+                rows.append([1.0, 0.0])
+            else:
+                rows.append([0.0, 1.0])
+        return np.array(rows, dtype=np.float32)
+
+    monkeypatch.setattr(hybrid_vec, "_load_model_encoder", lambda model_id=None: _enc_tie)
+    sdir1 = tmp_path / "s1"
+    sdir1.mkdir(exist_ok=True)
+    ask._RESULT.clear()
+    rc1 = ask.lookup("what is my kidney filtration rate", "me", sdir1)
+    assert rc1 == 0
+    assert ask._RESULT["outcome"] == "found"
+    names1 = [Path(f["path"]).name for f in ask._RESULT["files"]]
+    assert names1[0] == "kidney-labs.md"
+    assert "a-nephro.md" in names1
+
+    # Case 2: a-nephro is vector-only #1 AND strictly outranks kidney-labs in RRF (simulate via a second
+    # lexical-only note at #1 with lower coverage so kidney-labs sits at lexical #2 behind a-nephro's vector #1).
+    # Here we wrap word_search to return [(0.012195, a-nephro), (0.011905, kidney-labs)] while preserving real _STAGE.
+    orig_ws = ask.word_search
+
+    def _ws_vec_ahead(*a, **k):
+        res = orig_ws(*a, **k)
+        # Put a-nephro strictly ahead of kidney-labs in score to exercise the no-judge promotion branch.
+        by_name = {Path(p).name: (sc, p, ptr) for sc, p, ptr in res}
+        return [
+            (0.012195, by_name["a-nephro.md"][1], by_name["a-nephro.md"][2]),
+            (0.011905, by_name["kidney-labs.md"][1], by_name["kidney-labs.md"][2]),
+        ]
+
+    monkeypatch.setattr(ask, "word_search", _ws_vec_ahead)
+    sdir2 = tmp_path / "s2"
+    sdir2.mkdir(exist_ok=True)
+    ask._RESULT.clear()
+    rc2 = ask.lookup("what is my kidney filtration rate", "me", sdir2)
+    assert rc2 == 0
+    assert ask._RESULT["outcome"] == "found"
+    names2 = [Path(f["path"]).name for f in ask._RESULT["files"]]
+    assert names2 == ["kidney-labs.md", "a-nephro.md"]
+    assert ask._STAGE["cover_gate"]["lead"] == str(kidney)

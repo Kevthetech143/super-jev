@@ -189,14 +189,17 @@ def rrf_fuse(
 ) -> list[tuple[float, str]]:
     """Reciprocal Rank Fusion (frozen defaults: k=40, w_lex=0.5, w_vec=0.5, NO post-RRF diversity cap).
 
-    Returns [(rrf_score, path), ...] sorted descending by score, tie-broken by path ascending.
+    Returns [(rrf_score, path), ...] sorted descending by score, tie-broken by lexical rank first
+    (so a lexical match beats a tied vector-only file) and then by path ascending.
     """
     scores: dict[str, float] = {}
+    lex_rank: dict[str, int] = {}
     for idx, p in enumerate(lex_paths, start=1):
         scores[p] = scores.get(p, 0.0) + w_lex / (k + idx)
+        lex_rank.setdefault(p, idx)
     for idx, p in enumerate(vec_paths, start=1):
         scores[p] = scores.get(p, 0.0) + w_vec / (k + idx)
-    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    ranked = sorted(scores.items(), key=lambda kv: (-round(kv[1], 6), lex_rank.get(kv[0], 10**9), kv[0]))
     return [(round(sc, 6), p) for p, sc in ranked[:limit]]
 
 
