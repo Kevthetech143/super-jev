@@ -3121,7 +3121,7 @@ def is_run_folder(folder: str) -> bool:
 
 def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), extra=(),
                 reads=None, index_path=None, candidates=None, items=None, fts=None, read_paths=(), held=None,
-                *, vec_db=None, vec_who=(), vec_cache_path=None, vec_out_of_scope=None, vec_encoder=None) -> list:
+                *, vec_db=None, vec_pointers=None, vec_who=(), vec_cache_path=None, vec_out_of_scope=None, vec_encoder=None) -> list:
     """Local, no provider calls: [(score, path, pointer)] of the principal's reviewed
     files best matching the question (`widened_lexical_full`, plus optional fail-open
     `minishlab/blink-8M` RRF k=40, w_lex=0.5, w_vec=0.5 when model2vec is available and
@@ -3349,9 +3349,10 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                     d = docs[p]
                     mt = hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1])
                     extra_vec_docs[p] = (d[0], hybrid_vec.doc_signature(d[8], mt), mt)
-            names_map = {p: connector_names(p) for p in pointers}
+            v_scope_ptrs = list(pointers) if vec_pointers is None else list(vec_pointers)
+            names_map = {p: connector_names(p) for p in set(pointers) | set(v_scope_ptrs)}
             vec_paths, v_ptrs, vtrace = hybrid_vec.search_index_sqlite(
-                question, vec_db, pointers, vec_who,
+                question, vec_db, v_scope_ptrs, vec_who,
                 skip=skip_set | set(extra),
                 out_of_scope_fn=vec_out_of_scope,
                 test_material_fn=lambda path, ptr: prepare_bulk.is_test_material(
@@ -4257,7 +4258,7 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     # question; the content check still decides what is kept.
     reads = {}  # one read+sha pass shared by edited_held and word_search
     use_stat_memo(principal)  # ...and a stat-keyed memo across asks: an unchanged file is not re-read
-    icands, fitems, ftocs, fts_nums, fb_paths, vouched = None, None, None, None, set(), set()
+    icands, fitems, ftocs, fts_nums, fb_paths, vouched, ix_ptrs = None, None, None, None, set(), set(), []
     held_ix = []  # the index's held rows (reviewed bytes the secret scan now holds) of the sets it serves
     if idx_read:
         try:
@@ -4322,6 +4323,7 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
                         **({"items": fitems, "fts": fts_nums} if fts_nums else {}),
                         extra=set(edited["secret"]) | held_paths, held=held_found,
                         vec_db=idx_read.db if (idx_read and fts_nums) else None,
+                        vec_pointers=ix_ptrs if (idx_read and fts_nums) else None,
                         vec_who=sorted(who),
                         vec_cache_path=sdir / hybrid_vec.CACHE_FILENAME,
                         vec_out_of_scope=other_person)

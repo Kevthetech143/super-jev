@@ -529,7 +529,11 @@ def search_index_sqlite(
         index_paths: list[str] = []
 
         if pointers:
-            sql = f"SELECT m.path, m.pointer, m.sha, m.lab FROM fts_map m WHERE m.pointer IN ({','.join('?' * len(pointers))})"
+            sql = (
+                "SELECT m.path, m.pointer, m.sha, m.lab "
+                "FROM fts_map m JOIN files f ON f.path = m.path AND f.pointer = m.pointer AND f.sha256 = m.sha "
+                f"WHERE m.pointer IN ({','.join('?' * len(pointers))})"
+            )
             args: list[str] = list(pointers)
             if who:
                 sql += f" AND (m.person='' OR m.person IN ({','.join('?' * len(who))}))"

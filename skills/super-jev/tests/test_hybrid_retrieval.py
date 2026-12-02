@@ -448,3 +448,59 @@ def test_zoom_folder_scoring_handles_hybrid_rrf_scores_cleanly(tmp_path, monkeyp
     assert top_folders[0][0].endswith("kidney")
     assert top_folders[0][3] == 1.0
     assert top_folders[1][0].endswith("garden") and 0.15 < top_folders[1][3] < 0.25
+
+
+def test_vector_search_excludes_stale_untrusted_pointers_and_unreviewed_files(tmp_path, monkeypatch):
+    """Regression for Opus review Round 2 Finding #1: vector index search must ONLY query
+    trusted pointers (`ix_ptrs`) and must join `files` so stale/removed rows in `fts_map`
+    from untrusted sets can never leak into results."""
+    idx = file_index.FileIndex("me", tmp_path / "index.sqlite")
+    p1_file = tmp_path / "p1" / "kidney.md"
+    p2_stale = tmp_path / "p2" / "old-renal.md"
+    p1_unreviewed = tmp_path / "p1" / "orphan-renal.md"
+    for p in (p1_file, p2_stale, p1_unreviewed):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"# {p.stem}\nKidney renal filtration details.\n")
+
+    def put_row(path: Path, ptr: str, in_files_table: bool):
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        item = {"sha": sha, "heading": path.stem, "whole": {"kidney": 2, "renal": 2, "filtration": 2},
+                "passages": [[{"kidney": 2, "renal": 2, "filtration": 2}, 6, []]], "secret": False}
+        if in_files_table:
+            st = path.stat()
+            idx.db.execute("INSERT INTO files VALUES(?,?,?,?,?,1,?)",
+                           (str(path), ptr, st.st_size, st.st_mtime_ns, sha, sha))
+        idx.fts_put(str(path), ptr, "", sha, "", "kidney renal filtration", path.stem, 1, 6, json.dumps(item), None)
+
+    put_row(p1_file, "p1", in_files_table=True)
+    put_row(p2_stale, "p2", in_files_table=True)        # stale/untrusted pointer p2 (NOT in ix_ptrs)
+    put_row(p1_unreviewed, "p1", in_files_table=False)  # orphaned fts_map row missing from `files`
+    idx.fts_finish(ask.FTS_VERSION)
+
+    enc, _ = _bow_encoder(["kidney", "renal", "filtration", "other"])
+    # Trusted pointer list is ONLY ["p1"], even though search_pointers includes ["p1", "p2"].
+    vec_paths, ptr_map, tr = hybrid_vec.search_index_sqlite(
+        "kidney renal filtration", idx.db, ["p1"], [], encoder=enc
+    )
+    assert tr["used"] is True
+    assert vec_paths == [str(p1_file)]
+    assert str(p2_stale) not in vec_paths and str(p1_unreviewed) not in vec_paths
+    assert set(ptr_map.keys()) == {str(p1_file)}
+
+    # Also verify through ask.word_search with vec_pointers=["p1"] while pointers=["p1", "p2"]
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+    p1_sha = hashlib.sha256(p1_file.read_bytes()).hexdigest()
+    cands = [("p1", str(p1_file), {"pass": True, "sha256": p1_sha})]
+    items = {str(p1_file): {"sha": p1_sha, "heading": "kidney", "whole": {"kidney": 2, "renal": 2, "filtration": 2},
+                            "passages": [[{"kidney": 2, "renal": 2, "filtration": 2}, 6, []]], "secret": False}}
+    fts = {"n": 1, "passages": 1, "size": 6, "df": {"kidney": 1, "renal": 1, "filtration": 1},
+           "variants": {"kidney": {"kidney"}, "renal": {"renal"}, "filtration": {"filtration"}},
+           "syn_variants": {"kidney": set(), "renal": set(), "filtration": set()},
+           "terms": ["kidney", "renal", "filtration"], "local": set()}
+    res = ask.word_search(
+        "kidney renal filtration", ["p1", "p2"], limit=5,
+        candidates=cands, items=items, fts=fts,
+        vec_db=idx.db, vec_pointers=["p1"], vec_encoder=enc,
+    )
+    assert [p for _, p, _ in res] == [str(p1_file)]
+    idx.close()

@@ -62,7 +62,7 @@ CONVERSATIONAL_STOPWORDS = BASE_STOPWORDS | frozenset({
     "next", "today",
 })
 
-# Everyday domain-general English synonyms (superset of ask.SYNONYMS; zero corpus hacks).
+# Everyday English synonyms plus Super Jev's existing SYNONYMS pairs (e.g. rebalance/holdings -> watchlist).
 GENERAL_SYNONYMS: dict[str, tuple[str, ...]] = {
     "verify": ("check", "feedback", "validate", "confirm"),
     "rebalance": ("watchlist", "allocation"),
@@ -258,7 +258,8 @@ def soft_coverage_factor(coverage: float) -> float:
 
 
 def folder_series_keys(path: str, home: Path | None = None) -> tuple[str, str]:
-    """Domain-agnostic immediate parent folder + normalized series-pattern keys for diversity capping."""
+    """Immediate parent folder + normalized series-pattern keys (dates, PR/part/version tags,
+    pr-history folders, and daily source digests) for lexical diversity capping."""
     p = Path(path)
     parent = str(p.parent)
     rel = path
