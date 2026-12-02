@@ -11,8 +11,13 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only environments (e.g. CI)
+    np = None
 import pytest
+
+NEEDS_NP = pytest.mark.skipif(np is None, reason="optional numpy not installed")
 
 SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL))
@@ -180,6 +185,7 @@ def test_build_meta_terms_text_scrubs_secrets_and_filters_hex_and_stopwords():
     assert "<intro>" not in text and "Milestones ; Risks" in text
 
 
+@NEEDS_NP
 def test_vector_cache_incremental_hit_miss_invalidation_and_pruning(tmp_path):
     cache_path = tmp_path / hybrid_vec.CACHE_FILENAME
     enc, calls = _bow_encoder(["alpha", "beta", "gamma", "other"])
@@ -236,8 +242,13 @@ def test_fail_open_when_disabled_or_model2vec_missing_or_encoder_crashes(tmp_pat
 
     # 1. Explicit env disable -> zero crash, lexical-only result
     monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
-    enc, calls = _bow_encoder(["alpha", "beta", "other"])
-    res_off = ask.word_search("alpha signal", ["p1"], vec_encoder=enc)
+    calls = []
+
+    def _noop_enc(texts):
+        calls.append(list(texts))
+        return []
+
+    res_off = ask.word_search("alpha signal", ["p1"], vec_encoder=_noop_enc)
     assert res_off and res_off[0][1] == str(f1)
     assert calls == []  # encoder never invoked when disabled
     assert ask._STAGE["hybrid_vec"]["used"] is False
@@ -256,9 +267,13 @@ def test_fail_open_when_disabled_or_model2vec_missing_or_encoder_crashes(tmp_pat
     res_err = ask.word_search("alpha signal", ["p1"], vec_encoder=boom)
     assert res_err and res_err[0][1] == str(f1)
     assert ask._STAGE["hybrid_vec"]["used"] is False
-    assert "RuntimeError" in ask._STAGE["hybrid_vec"]["reason"]
+    if np is not None:
+        assert "RuntimeError" in ask._STAGE["hybrid_vec"]["reason"]
+    else:
+        assert ask._STAGE["hybrid_vec"]["reason"]
 
 
+@NEEDS_NP
 def test_hybrid_rrf_rescues_semantic_file_and_respects_code_only_gate_and_secrets(tmp_path, monkeypatch):
     # File 1: exact lexical decoy; File 2: semantic rescue via vector branch; File 3: held secret (never ranked)
     decoy = tmp_path / "heartbeat-log.md"
@@ -332,6 +347,7 @@ def test_fts_wide_variants_matches_full_vocab_scan(tmp_path, monkeypatch):
     idx.close()
 
 
+@NEEDS_NP
 def test_vector_branch_on_keeps_not_found_on_nonsense_and_drops_unrelated_notes(tmp_path, monkeypatch):
     """Regression for Opus review Finding #1: turning on the vector branch must NEVER turn
     a nonsense question into matches or leak unrelated notes alongside a single real hit."""
@@ -411,7 +427,10 @@ def test_offline_only_model_loader_never_hits_network_and_fails_open(tmp_path, m
     monkeypatch.setattr(hybrid_vec, "_DEPS_AVAILABLE", True)
     docs = {"/d/a.md": ("sig1", "alpha note")}
     paths, tr = hybrid_vec.search_vector_docs("alpha", docs, model_id="minishlab/not-cached-anywhere")
-    assert paths == [] and tr["used"] is False and "FileNotFoundError" in tr["reason"]
+    if np is not None:
+        assert paths == [] and tr["used"] is False and "FileNotFoundError" in tr["reason"]
+    else:
+        assert paths == [] and tr["used"] is False and tr["reason"]
     assert called_from_pretrained == []
 
 
@@ -450,6 +469,7 @@ def test_zoom_folder_scoring_handles_hybrid_rrf_scores_cleanly(tmp_path, monkeyp
     assert top_folders[1][0].endswith("garden") and 0.15 < top_folders[1][3] < 0.25
 
 
+@NEEDS_NP
 def test_vector_search_excludes_stale_untrusted_pointers_and_unreviewed_files(tmp_path, monkeypatch):
     """Regression for Opus review Round 2 Finding #1: vector index search must ONLY query
     trusted pointers (`ix_ptrs`) and must join `files` so stale/removed rows in `fts_map`
@@ -558,6 +578,7 @@ def test_distinguishing_qualifiers_not_dropped_as_stopwords(tmp_path, monkeypatc
         assert unwanted_name not in got, (q, got)
 
 
+@NEEDS_NP
 def test_hybrid_pre_rrf_lexical_floor_drops_weak_single_term_noise_while_keeping_semantic_rescue(tmp_path, monkeypatch):
     """A weak lexical tail match (< 25% of top lexical score) with cosine=0 must NOT borrow
     lexical rank 2 in RRF and leak past HYBRID_REL_FLOOR; true semantic rescues still enter via vec_paths."""
@@ -627,6 +648,7 @@ def test_hybrid_pre_rrf_lexical_floor_drops_weak_single_term_noise_while_keeping
     assert "mortgage.md" not in names_b
 
 
+@NEEDS_NP
 def test_hybrid_25_to_55_band_blocks_cosine_zero_and_keeps_vector_corroborated(tmp_path, monkeypatch):
     """A document in the 25%-55% lexical band with cosine=0 must NOT leak past FALLBACK_REL_FLOOR (0.55)
     when hybrid is on; a document in the same 25%-55% band that IS corroborated by the vector model
@@ -684,6 +706,7 @@ def test_hybrid_25_to_55_band_blocks_cosine_zero_and_keeps_vector_corroborated(t
     assert "address.md" not in names
 
 
+@NEEDS_NP
 def test_vector_index_drops_deleted_secret_edited_and_stale_modified_files(tmp_path, monkeypatch):
     """Regression for Opus review Round 6 Findings #1 & #2:
     Index-sourced vector hits must be verified on disk before RRF fusion:
@@ -786,6 +809,7 @@ def test_vector_index_drops_deleted_secret_edited_and_stale_modified_files(tmp_p
     idx.close()
 
 
+@NEEDS_NP
 def test_harness_only_code_only_gate_blocks_zero_word_vector_only_hit(tmp_path, monkeypatch, capsys):
     """Regression for Opus review Round 7 Finding #1 & #2:
     In harness-only (no-judge) mode, when lexical search finds zero files (pcover == {}) and
@@ -844,6 +868,7 @@ def test_harness_only_code_only_gate_blocks_zero_word_vector_only_hit(tmp_path, 
     assert "covering>=50%=" not in trace_out
 
 
+@NEEDS_NP
 def test_rrf_tiebreak_and_no_judge_promotion_preserve_word_match_and_semantic_rescues(tmp_path, monkeypatch):
     """Regression for Opus review Round 8:
       1) Equal RRF scores break ties by lexical rank first (kidney-labs.md beats alphabetically-earlier a-nephro.md).
