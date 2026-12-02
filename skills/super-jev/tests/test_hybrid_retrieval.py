@@ -682,3 +682,104 @@ def test_hybrid_25_to_55_band_blocks_cosine_zero_and_keeps_vector_corroborated(t
     assert names[0] == "wifi.md"
     assert "floorplan.md" in names
     assert "address.md" not in names
+
+
+def test_vector_index_drops_deleted_secret_edited_and_stale_modified_files(tmp_path, monkeypatch):
+    """Regression for Opus review Round 6 Findings #1 & #2:
+    Index-sourced vector hits must be verified on disk before RRF fusion:
+      1) Deleted files are dropped (never returned as hits).
+      2) Files edited to contain a secret are dropped AND appended to `held`.
+      3) Non-secret edited files are dropped (never ranked on stale indexed text) AND marked in `word_changed`."""
+    idx = file_index.FileIndex("me", tmp_path / "index.sqlite")
+    kidney = tmp_path / "p1" / "kidney.md"
+    nephro = tmp_path / "p1" / "nephro.md"
+    kidney.parent.mkdir(parents=True, exist_ok=True)
+    kidney.write_text("# Kidney labs\nEstimated kidney filtration rate eGFR 92.\n")
+    nephro.write_text("# Nephrology notes\nCreatinine clearance panel looks normal.\n")
+
+    def index_file(path: Path, body_words: dict, body_str: str):
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        st = path.stat()
+        item = {"sha": sha, "heading": path.stem, "whole": body_words,
+                "passages": [[body_words, sum(body_words.values()), []]], "secret": False}
+        idx.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,1,?)",
+                       (str(path), "p1", st.st_size, st.st_mtime_ns, sha, sha))
+        idx.fts_put(str(path), "p1", "", sha, "", body_str, path.stem, 1, sum(body_words.values()), json.dumps(item), None)
+        return sha, item
+
+    k_sha, k_item = index_file(kidney, {"kidney": 2, "filtration": 2, "rate": 2}, "kidney filtration rate")
+    index_file(nephro, {"nephrology": 2, "creatinine": 2, "clearance": 2}, "nephrology creatinine clearance")
+    idx.fts_finish(ask.FTS_VERSION)
+
+    # Encoder gives BOTH kidney and nephro strong similarity with the query so nephro is a vector-only hit.
+    def _enc(texts):
+        rows = []
+        for t in texts:
+            tl = t.lower()
+            if "kidney" in tl or "filtration" in tl:
+                rows.append([1.0, 0.0, 0.0])
+            elif "nephro" in tl or "creatinine" in tl:
+                rows.append([0.9, 0.4359, 0.0])
+            else:
+                rows.append([0.0, 0.0, 1.0])
+        return np.array(rows, dtype=np.float32)
+
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+    cands = [("p1", str(kidney), {"pass": True, "sha256": k_sha})]
+    items = {str(kidney): k_item}
+    fts = {
+        "n": 2, "passages": 2, "size": 12,
+        "df": {"kidney": 1, "filtration": 1, "rate": 1},
+        "variants": {"kidney": {"kidney"}, "filtration": {"filtration"}, "rate": {"rate"}},
+        "syn_variants": {"kidney": set(), "filtration": set(), "rate": set()},
+        "terms": ["kidney", "filtration", "rate"],
+        "local": set(),
+    }
+
+    # Baseline: both files exist and match indexed sha -> nephro IS semantically rescued.
+    base_res = ask.word_search(
+        "kidney filtration rate", ["p1"], limit=5,
+        candidates=cands, items=items, fts=fts,
+        vec_db=idx.db, vec_pointers=["p1"],
+        vec_cache_path=tmp_path / "vec_guard.sqlite", vec_encoder=_enc,
+    )
+    assert [Path(p).name for _, p, _ in base_res] == ["kidney.md", "nephro.md"]
+
+    # Case 1: Delete nephro.md on disk -> MUST be dropped.
+    nephro.unlink()
+    held_del = []
+    del_res = ask.word_search(
+        "kidney filtration rate", ["p1"], limit=5,
+        candidates=cands, items=items, fts=fts, held=held_del,
+        vec_db=idx.db, vec_pointers=["p1"],
+        vec_cache_path=tmp_path / "vec_guard.sqlite", vec_encoder=_enc,
+    )
+    assert [Path(p).name for _, p, _ in del_res] == ["kidney.md"]
+    assert held_del == []
+
+    # Case 2: Rewrite nephro.md with a secret -> MUST be dropped AND appended to `held`.
+    nephro.write_text("# Nephrology notes\napi_key = sk-live-secret1234567890abcdef\n")
+    held_sec = []
+    sec_res = ask.word_search(
+        "kidney filtration rate", ["p1"], limit=5,
+        candidates=cands, items=items, fts=fts, held=held_sec,
+        vec_db=idx.db, vec_pointers=["p1"],
+        vec_cache_path=tmp_path / "vec_guard.sqlite", vec_encoder=_enc,
+    )
+    assert [Path(p).name for _, p, _ in sec_res] == ["kidney.md"]
+    assert str(nephro) in held_sec
+
+    # Case 3: Rewrite nephro.md with benign modified content -> MUST be dropped (stale index text)
+    # AND recorded in _STAGE["word_changed"] without being marked held.
+    nephro.write_text("# Groceries\nMilk eggs bread.\n")
+    held_edit = []
+    edit_res = ask.word_search(
+        "kidney filtration rate", ["p1"], limit=5,
+        candidates=cands, items=items, fts=fts, held=held_edit,
+        vec_db=idx.db, vec_pointers=["p1"],
+        vec_cache_path=tmp_path / "vec_guard.sqlite", vec_encoder=_enc,
+    )
+    assert [Path(p).name for _, p, _ in edit_res] == ["kidney.md"]
+    assert held_edit == []
+    assert str(nephro) in ask._STAGE["word_changed"]
+    idx.close()

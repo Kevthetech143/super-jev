@@ -3340,6 +3340,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
     if hybrid_vec.is_enabled(has_custom_encoder=vec_encoder is not None):
         ptr_by_path = {p: d[0] for p, d in docs.items()}
         vec_paths, vtrace = [], {"used": False, "reason": "skipped"}
+        vec_invalid = set()
         min_cos = hybrid_vec.VEC_MIN_COSINE if lex_capped else hybrid_vec.VEC_ALONE_MIN_COSINE
         if vec_db is not None:
             local_set = set(fts["local"]) if fts else set()
@@ -3363,6 +3364,61 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 min_cosine=min_cos,
                 encoder=vec_encoder,
             )
+            if vec_paths:
+                # Verify every index-sourced vector hit on disk before fusion: drop deleted/unreadable
+                # files, hold secret-edited files, and mark+drop non-secret edits so stale pre-edit
+                # indexed embeddings never return as hits.
+                to_check_vec = [vp for vp in vec_paths if vp not in extra_vec_docs]
+                indexed_shas = {}
+                if to_check_vec:
+                    for i in range(0, len(to_check_vec), 500):
+                        chunk = to_check_vec[i:i + 500]
+                        qmarks = ",".join("?" * len(chunk))
+                        for p_row, ptr_row, sha_row in vec_db.execute(
+                            f"SELECT path, pointer, sha256 FROM files WHERE path IN ({qmarks})", chunk
+                        ):
+                            indexed_shas[(p_row, ptr_row)] = sha_row
+                verified_vec = []
+                for vp in vec_paths:
+                    if vp in extra_vec_docs:
+                        verified_vec.append(vp)
+                        continue
+                    try:
+                        if not Path(vp).is_file():
+                            vec_invalid.add(vp)
+                            continue
+                    except OSError:
+                        vec_invalid.add(vp)
+                        continue
+                    got = read_sha(vp, reads)
+                    if got is None:
+                        vec_invalid.add(vp)
+                        continue
+                    raw, sha = got
+                    idx_sha = indexed_shas.get((vp, v_ptrs.get(vp, "")))
+                    if not idx_sha:
+                        vec_invalid.add(vp)
+                        continue
+                    if sha == idx_sha:
+                        if vp in extra:
+                            if held is not None and vp not in held:
+                                held.append(vp)
+                            vec_invalid.add(vp)
+                            continue
+                        verified_vec.append(vp)
+                        continue
+                    # File changed on disk since last index refresh: never rank on stale indexed text.
+                    text = raw.decode("utf-8", "replace")
+                    if has_secret(text):
+                        if held is not None and vp not in held:
+                            held.append(vp)
+                    else:
+                        if vp not in changed:
+                            changed.append(vp)
+                    vec_invalid.add(vp)
+                vec_paths = verified_vec
+                if vec_invalid:
+                    _STAGE["word_changed"] = changed[:STAGE_LIST_CAP]
             ptr_by_path.update(v_ptrs)
         else:
             mem_docs = {}
@@ -3379,6 +3435,9 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 encoder=vec_encoder,
             )
         _STAGE["hybrid_vec"] = vtrace
+        if vec_invalid:
+            lex_capped = [r for r in lex_capped if r[1] not in vec_invalid]
+            final_pool = lex_capped
         if vec_paths:
             vec_set = set(vec_paths)
             lex_runs = {d for d in {os.path.dirname(r[1]) for r in lex_capped[:limit * 4]} if is_run_folder(d)}
