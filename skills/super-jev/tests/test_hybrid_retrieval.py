@@ -655,10 +655,14 @@ def test_hybrid_25_to_55_band_blocks_cosine_zero_and_keeps_vector_corroborated(t
     (cosine >= VEC_MIN_COSINE) DOES stay in hybrid results."""
     wifi = tmp_path / "wifi.md"
     wifi.write_text("# Third floor setup\nThe home office sits on the third floor beside the router.\n")
+    # Note: `layout.md` (no "floor" filename subword) and `address.md` BOTH sit strictly in the
+    # 25%-55% lexical band under plateaued soft_coverage_factor (>= 0.50 -> 1.0), whereas a file
+    # named `floorplan.md` matching "home", "office", and the filename subword "floor" legitimately
+    # clears the 0.55 lexical-only cut on its own.
     address = tmp_path / "address.md"
     address.write_text("# Mailing address\nOur home office mailing address is 42 Oak Lane.\n")
-    floorplan = tmp_path / "floorplan.md"
-    floorplan.write_text("# House layout\nThe home office room upstairs has two windows.\n")
+    layout = tmp_path / "layout.md"
+    layout.write_text("# House layout\nThe home office room upstairs has two windows.\n")
     filler_a = tmp_path / "groceries.md"
     filler_a.write_text("# Groceries\nApples bananas oats.\n")
     filler_b = tmp_path / "garden.md"
@@ -666,19 +670,19 @@ def test_hybrid_25_to_55_band_blocks_cosine_zero_and_keeps_vector_corroborated(t
     filler_c = tmp_path / "taxes.md"
     filler_c.write_text("# Taxes\nQuarterly estimated filing notes.\n")
 
-    docs = [wifi, address, floorplan, filler_a, filler_b, filler_c]
+    docs = [wifi, address, layout, filler_a, filler_b, filler_c]
     monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs))
 
-    # Prove address.md and floorplan.md BOTH sit strictly in the 25%-55% lexical band (dropped by lexical-only 0.55).
+    # Prove address.md and layout.md BOTH sit strictly in the 25%-55% lexical band (dropped by lexical-only 0.55).
     monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
     lex_only = ask.word_search("what floor is my home office on", ["p1"])
     assert [Path(p).name for _, p, _ in lex_only] == ["wifi.md"]
     all_lex = {Path(p).name: sc for sc, p, _ in ask._STAGE["word"]["all"]}
     top_sc = all_lex["wifi.md"]
     assert top_sc * hybrid_vec.HYBRID_LEX_REL_FLOOR <= all_lex["address.md"] < top_sc * ask.FALLBACK_REL_FLOOR
-    assert top_sc * hybrid_vec.HYBRID_LEX_REL_FLOOR <= all_lex["floorplan.md"] < top_sc * ask.FALLBACK_REL_FLOOR
+    assert top_sc * hybrid_vec.HYBRID_LEX_REL_FLOOR <= all_lex["layout.md"] < top_sc * ask.FALLBACK_REL_FLOOR
 
-    # Enable hybrid: wifi=1.0, floorplan=0.80 (corroborated!), address=0.0 (uncorroborated!)
+    # Enable hybrid: wifi=1.0, layout=0.80 (corroborated!), address=0.0 (uncorroborated!)
     monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
 
     def _enc(texts):
@@ -702,7 +706,7 @@ def test_hybrid_25_to_55_band_blocks_cosine_zero_and_keeps_vector_corroborated(t
     )
     names = [Path(p).name for _, p, _ in got]
     assert names[0] == "wifi.md"
-    assert "floorplan.md" in names
+    assert "layout.md" in names
     assert "address.md" not in names
 
 
@@ -955,3 +959,142 @@ def test_rrf_tiebreak_and_no_judge_promotion_preserve_word_match_and_semantic_re
     names2 = [Path(f["path"]).name for f in ask._RESULT["files"]]
     assert names2 == ["kidney-labs.md", "a-nephro.md"]
     assert ask._STAGE["cover_gate"]["lead"] == str(kidney)
+
+
+def test_fused_compound_bigram_bridges_parent_terms_without_inflating_idf(tmp_path, monkeypatch):
+    """Fused compound bigrams (e.g. 'webpages', 'superjev') must bridge to their parent query
+    terms without being appended to `terms` or inflating `total` IDF denominator (which would
+    penalize docs that use the separate words 'web' and 'pages')."""
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    index_f = tools_dir / "TOOLS-INDEX.md"
+    index_f.write_text("# Tool Index\nThis tool reads web pages and returns clean markdown.\n")
+    noisy_f = tmp_path / "random-notes.md"
+    noisy_f.write_text("# Misc notes\nSometimes a tool reads webpages quickly.\n")
+    fused_only_f = tmp_path / "superjev-guide.md"
+    fused_only_f.write_text("# Superjev release guide\nFollow the superjev release checklist step by step.\n")
+    pad = [tmp_path / f"pad{i}.md" for i in range(12)]
+    for i, f in enumerate(pad):
+        f.write_text(f"# Pad {i}\nUnrelated gardening and cooking notes {i}.\n")
+
+    docs = [index_f, noisy_f, fused_only_f, *pad]
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs))
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+
+    # 1. Split words ("web" + "pages") must NOT be penalized by a rare "webpages" token in another doc.
+    res = ask.word_search("what tool reads web pages", ["p1"], limit=5)
+    assert "webpages" not in ask._STAGE["word"]["terms"]
+    assert ask._STAGE["word"]["cover"][str(index_f)] == pytest.approx(1.0)
+    assert res and res[0][1] == str(index_f)
+
+    # 2. A doc containing only the fused spelling ("superjev") must STILL cover "super" and "jev".
+    ask._STAGE.clear()
+    res_fused = ask.word_search("how to ship a super jev release", ["p1"], limit=5)
+    assert "superjev" not in ask._STAGE["word"]["terms"]
+    assert res_fused and res_fused[0][1] == str(fused_only_f)
+    assert ask._STAGE["word"]["cover"][str(fused_only_f)] > 0.70
+
+    # 3. Conversational-stopword parent ("show" filtered out, "case" kept) still bridges "showcase"
+    # to the kept parent "case" without adding "showcase" or "show" to `terms`.
+    showcase_f = tmp_path / "demo.md"
+    showcase_f.write_text("# Product showcase\nAnnual product showcase schedule.\n")
+    docs_sc = [*docs, showcase_f]
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs_sc))
+    ask._STAGE.clear()
+    res_sc = ask.word_search("please show case schedule", ["p1"], limit=5)
+    assert "showcase" not in ask._STAGE["word"]["terms"]
+    assert "show" not in ask._STAGE["word"]["terms"]
+    assert res_sc and res_sc[0][1] == str(showcase_f)
+    assert ask._STAGE["word"]["cover"][str(showcase_f)] == pytest.approx(1.0)
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs))
+
+    # 4. Same parity on the FTS (_index_word_search -> fts_pick) path.
+    db_path = tmp_path / "index.sqlite"
+    idx = file_index.FileIndex("me", db_path)
+    try:
+        cache_map = _cache(docs)
+        for p in docs:
+            text = p.read_text()
+            sha = cache_map[str(p)]["sha256"]
+            item = ask._index_item(text, sha, True)
+            st = p.stat()
+            idx.db.execute(
+                "INSERT INTO files VALUES(?,?,?,?,?,1,?)",
+                (str(p), "p1", st.st_size, st.st_mtime_ns, sha, sha),
+            )
+            body_toks = " ".join(set(item["whole"]) | set(ask.words(str(p).replace("/", " ").replace("-", " "))))
+            ser_item = {
+                "sha": item["sha"],
+                "heading": item["heading"],
+                "whole": dict(item["whole"]),
+                "passages": [[dict(c), n, sorted(ps)] for c, n, ps in item["passages"]],
+                "secret": bool(item.get("secret")),
+            }
+            idx.fts_put(
+                str(p), "p1", "", sha, "", body_toks, p.stem,
+                len(item["passages"]), sum(n for _, n, _ in item["passages"]),
+                json.dumps(ser_item), None,
+            )
+        idx.fts_finish(ask.FTS_VERSION)
+        got, why = ask.fts_pick(
+            idx, "what tool reads web pages", ["p1"], {""}, lambda _: False
+        )
+        assert why is None and got is not None
+        cands, items, _trows, fts, _trace = got
+        assert "webpages" not in fts["terms"]
+        assert "webpages" in fts["variants"]["web"] and "webpages" in fts["variants"]["pages"]
+        ask._STAGE.clear()
+        res_fts = ask.word_search(
+            "what tool reads web pages", ["p1"], limit=5,
+            candidates=cands, items=items, fts=fts,
+        )
+        assert res_fts and res_fts[0][1] == str(index_f)
+        assert ask._STAGE["word"]["cover"][str(index_f)] == pytest.approx(1.0)
+    finally:
+        idx.close()
+
+
+def test_soft_coverage_factor_plateaus_at_half_and_preserves_focused_docs(tmp_path, monkeypatch):
+    """soft_coverage_factor ramps partial matches in [0.15, 0.50) continuously up to 1.0
+    (scaling by cov/0.50, so 0.15 -> ~0.584 and 0.25 -> ~0.716) and plateaus at 1.0 for
+    >= 0.50 so focused docs are not penalized vs verbose catch-all docs."""
+    assert lexical_wide.soft_coverage_factor(0.0) == pytest.approx(lexical_wide.SOFT_COV_BASE)
+    assert lexical_wide.soft_coverage_factor(0.15) == pytest.approx(0.30 + 0.70 * ((0.15 / 0.50) ** 0.75))
+    assert lexical_wide.soft_coverage_factor(0.25) == pytest.approx(0.30 + 0.70 * (0.50 ** 0.75))
+    assert lexical_wide.soft_coverage_factor(0.15) < lexical_wide.soft_coverage_factor(0.25) < lexical_wide.soft_coverage_factor(0.35) < 1.0
+    assert lexical_wide.soft_coverage_factor(0.50) == pytest.approx(1.0)
+    assert lexical_wide.soft_coverage_factor(0.65) == pytest.approx(1.0)
+    assert lexical_wide.soft_coverage_factor(1.0) == pytest.approx(1.0)
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    focused = docs_dir / "provider-contract.md"
+    focused.write_text(
+        "# Provider Score Contract\n"
+        "Read the score number returned by the provider judge: 0.90+ is strong, 0.70-0.89 is partial.\n"
+        "Every score number uses the same 0..1 scale.\n"
+    )
+    verbose = docs_dir / "playbook.md"
+    verbose.write_text(
+        "# Release Playbook\n"
+        "This playbook explains how to ship a release and sends a status update back after each step.\n"
+        "See the score check once and read the number in the log.\n"
+    )
+    partial = docs_dir / "partial-hint.md"
+    partial.write_text("# Quick note\nScore threshold reminder.\n")
+    pad = [tmp_path / f"pad{i}.md" for i in range(10)]
+    for i, f in enumerate(pad):
+        f.write_text(f"# Pad {i}\nUnrelated bicycle maintenance notes {i}.\n")
+
+    docs = [focused, verbose, partial, *pad]
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs))
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+
+    res = ask.word_search("which doc explains how to read the score number provider sends back", ["p1"], limit=5)
+    assert res and res[0][1] == str(focused)
+    assert ask._STAGE["word"]["cover"][str(focused)] >= 0.50
+    assert ask._STAGE["word"]["cover"][str(focused)] < ask._STAGE["word"]["cover"][str(verbose)]
+    # Low-coverage partial (~0.25) still passes the 0.15 gate and sits strictly below the focused doc.
+    assert 0.15 <= ask._STAGE["word"]["cover"][str(partial)] < 0.50
+    by_path = {p: sc for sc, p, _ in ask._STAGE["word"]["all"]}
+    assert by_path[str(partial)] < by_path[str(focused)]
