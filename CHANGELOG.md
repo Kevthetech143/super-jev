@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.151 — 2026-12-02
+
+- **Lexical file retrieval ranking fixes.** Fused compound bigrams (e.g. `webpages`, `superjev`) now bridge as exact variants of their constituent parent query terms across the FTS, local-edited, and plain vocabulary search paths instead of inflating the IDF coverage denominator. `soft_coverage_factor` now ramps partial matches over `[0.15, 0.50)` and plateaus at `1.0` for coverage `>= 0.50` so focused documents are not penalized relative to longer verbose documents. Tests: `skills/super-jev/tests/test_hybrid_retrieval.py` (PR 428).
+
 ## 1.0.150 — 2026-12-02
 
 - **Widened lexical retrieval for skills and files, plus optional fail-open static-embedding hybrid search for files.** Skill search (`src/skill-retrieval.ts`) now uses zero-dependency widened BM25 with suffix stemming, prototype-safe synonym expansion, bigram fusion, typo recovery, and local-only `SKILL.md` metadata ranking (stripped before stdout or any judge). File search (`skills/super-jev/lexical_wide.py`, `ask.py`, `file_index.py`) adds widened lexical ranking with lexical-only folder/series diversity caps, plus an optional offline-only static-embedding vector branch (`skills/super-jev/hybrid_vec.py`, fused via RRF `k=40` equal weights, incremental SQLite cache registered in `setup.py` uninstall, disk/sha/secret freshness checks, and automatic fail-open to widened lexical when `model2vec` is absent or `SUPERJEV_HYBRID_VEC=0`). Tests: `test/skill-retrieval.test.ts`, `skills/super-jev/tests/test_hybrid_retrieval.py`.
