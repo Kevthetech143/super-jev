@@ -240,6 +240,8 @@ import zoom  # noqa: E402
 import judge_profile  # noqa: E402
 import context_setting  # noqa: E402
 import refresh_changed  # noqa: E402
+import lexical_wide  # noqa: E402
+import hybrid_vec  # noqa: E402
 
 SKILL = Path(__file__).resolve().parent / "dispatch.py"
 DEFAULT_KIND = "record"
@@ -1811,6 +1813,23 @@ def query_terms(question: str) -> list:
     skip = QUERY_STOPWORDS | HARNESS_FILLER if _STAGE.get("harness_only") else QUERY_STOPWORDS
     return list(dict.fromkeys(w for w in found if len(w) > 2 and w not in skip))
 
+
+def wide_query_terms(question: str) -> tuple:
+    """(terms, qwords, qfused) for widened lexical file search (`widened_lexical_full`).
+    Filters conversational filler words (falling back to QUERY_STOPWORDS if empty) and
+    preserves HARNESS_FILLER filtering in harness-only mode."""
+    raw = words(question.replace("'", "").replace("\u2019", ""))
+    extra_stop = frozenset(HARNESS_FILLER) if _STAGE.get("harness_only") else frozenset()
+    terms = lexical_wide.wide_query_words(raw, extra_stop=extra_stop)
+    stop = lexical_wide.CONVERSATIONAL_STOPWORDS | extra_stop
+    qwords = [w for w in raw if len(w) > 2 and w not in stop]
+    if not qwords:
+        base_stop = QUERY_STOPWORDS | extra_stop
+        qwords = [w for w in raw if len(w) > 2 and w not in base_stop]
+    qfused = {a + b for a, b in zip(raw, raw[1:])
+              if a not in lexical_wide.BASE_STOPWORDS and b not in lexical_wide.BASE_STOPWORDS and len(a + b) >= 4}
+    return terms, qwords, qfused
+
 def singular_of(t: str) -> str:
     """The singular of a plural-looking word ("taxes" -> "tax", "policies" -> "policy"), or "" when it is not one."""
     if len(t) > 4 and t.endswith("ies"):
@@ -2819,14 +2838,22 @@ def fts_pick(idx, question: str, pointers: list, who, out_of_scope_fn):
     ok, why = idx.fts_usable(FTS_VERSION)
     if not ok:
         return None, why
-    terms = query_terms(question)
+    terms, _qwords, qfused = wide_query_terms(question)
     if not terms:
         return None, "no question words"
     try:
         who = sorted(who)
-        variants = idx.fts_variants(terms, SYNONYMS, singular_of if _STAGE.get("harness_only") else None)
-        df = {t: idx.fts_df("body : (" + _fts_q(v) + ")", pointers, who) if v else 0 for t, v in variants.items()}
-        allv = set().union(*variants.values())
+        if qfused:
+            for bg in sorted(idx.fts_has_words(qfused)):
+                if bg not in terms:
+                    terms.append(bg)
+        variants, syn_variants = idx.fts_wide_variants(
+            terms, lexical_wide.GENERAL_SYNONYMS, lexical_wide.stem_word, singular_of)
+        df = {}
+        for t in terms:
+            tv = variants[t] | syn_variants[t]
+            df[t] = idx.fts_df("body : (" + _fts_q(tv) + ")", pointers, who) if tv else 0
+        allv = set().union(*variants.values(), *syn_variants.values()) if terms else set()
         wtop = idx.fts_top("body : (" + _fts_q(allv) + ")", pointers, FTS_K, who) if allv else []
         ttop = idx.fts_top(toc_match(terms), pointers, FTS_K, who)
         if len(ttop) < FTS_K:  # the TOC shortlist ties fall back to path order: pad with the first paths, as it does
@@ -2847,7 +2874,8 @@ def fts_pick(idx, question: str, pointers: list, who, out_of_scope_fn):
             trows[path] = trow
     edited = [c for c in idx.edited_candidates(pointers) if not out_of_scope_fn(c[1])]
     cands += edited
-    fts = {"n": stats["n"], "passages": stats["passages"], "size": stats["size"], "df": df, "variants": variants,
+    fts = {"n": stats["n"], "passages": stats["passages"], "size": stats["size"], "df": df,
+           "variants": variants, "syn_variants": syn_variants, "terms": list(terms),
            "local": {c[1] for c in edited}}
     return (cands, items, trows, fts,
             {"used": True, "k": FTS_K, "word_candidates": len(wtop), "toc_candidates": len(ttop), "edited": len(edited),
@@ -3092,27 +3120,28 @@ def is_run_folder(folder: str) -> bool:
         return False
 
 def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), extra=(),
-                reads=None, index_path=None, candidates=None, items=None, fts=None, read_paths=(), held=None) -> list:
+                reads=None, index_path=None, candidates=None, items=None, fts=None, read_paths=(), held=None,
+                *, vec_db=None, vec_who=(), vec_cache_path=None, vec_out_of_scope=None, vec_encoder=None) -> list:
     """Local, no provider calls: [(score, path, pointer)] of the principal's reviewed
-    files best matching the question's words (BM25 per CONFIRM_CHUNK passage, a file
-    scores its best passage; a file's path, description and stored question count triple
-    in every passage). Typos match a close word (difflib). A file must
-    cover FALLBACK_MIN_COVERAGE of the question's weighted words to be offered. Test/scratch
-    output is never searched; `skip` paths (already routed) are dropped before the top `limit`.
-    A reviewed file edited since connect stays searchable at its current text while its
-    pointer waits on the refresh (routing cannot see a stale pointer), if that text passes
-    the same secret scan and size ceiling connect applies; it is listed in the trace.
-    `extra` names edited files a refresh would hold. They never enter the ranking.
-    A file that still matches its review but whose text scans as a secret (the word item's flag, or `extra` for the
-    index's held rows) is never ranked either: it is appended to `held`."""
-    terms = query_terms(question)
+    files best matching the question (`widened_lexical_full`, plus optional fail-open
+    `minishlab/blink-8M` RRF k=40, w_lex=0.5, w_vec=0.5 when model2vec is available and
+    SUPERJEV_HYBRID_VEC != 0).
+
+    Lexical branch:
+      - Conversational stopword filtering (with base fallback) + suffix stemming + discounted
+        everyday synonyms (0.45 TF, 0.65 coverage) + adjacent fused bigrams
+      - Relaxed coverage gate (0.15) with soft coverage multiplier (0.30 + 0.70 * cov^0.75)
+      - BM25 per CONFIRM_CHUNK passage (best passage wins) + phrase + path/subword/date boosts
+      - Domain-agnostic diversity cap (max_per_folder=4, max_per_series=2) inside lexical ONLY.
+
+    Test/scratch output is never searched; `skip` paths are dropped before top `limit`.
+    Secret-held files never enter lexical or vector scoring and are appended to `held`."""
+    terms, qwords, qfused = wide_query_terms(question)
     if not terms:
         return []
+    if fts and fts.get("terms"):
+        terms = list(fts["terms"])
     docs, changed = {}, []
-    # Adjacent question words, in question order (before de-duplication); a passage keeps
-    # only the pairs it shares with these, so the pair pass costs little memory.
-    qwords = [w for w in words(question.replace("'", "").replace("\u2019", ""))
-              if len(w) > 2 and w not in QUERY_STOPWORDS]
     qpairs = list(dict.fromkeys((a, b) for a, b in zip(qwords, qwords[1:])
                                 if a != b and a in terms and b in terms))  # "step by step" is no phrase
     qkeys_s = {f"{a[:4]} {b[:4]}" for a, b in qpairs}
@@ -3156,103 +3185,226 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 continue
         head = " ".join([path.replace("/", " ").replace("-", " ").replace("_", " "), item["heading"],
                          str(entry.get("description") or ""), str(entry.get("question") or "")])
-        head_words = Counter(w for w in words(head) for _ in range(3))
+        hw_list = words(head)
+        head_words = Counter(w for w in hw_list for _ in range(3))
+        fused_head = {a + b for a, b in zip(hw_list, hw_list[1:]) if len(a) >= 2 and len(b) >= 2}
         htotal = sum(head_words.values())
         parts = [(c, n + htotal, {k for k in pairs if k in qkeys_s} if qkeys_s else set())
                  for c, n, pairs in item["passages"]]
-        docs[path] = (ptr, item["whole"], len(parts), head_words, parts)
+        docs[path] = (ptr, item["whole"], len(parts), head_words, parts, fused_head,
+                      item["heading"], str(entry.get("description") or ""), str(item.get("sha") or entry.get("sha256") or ""))
     if dirty and index_path:
         _save_word_index(index_path, index)
-    def variants_of(vocab):
-        return term_variants(terms, vocab)
     if not docs:
         return []
     _STAGE["word_changed"] = changed[:STAGE_LIST_CAP]
     if fts:
-        # S3b: the corpus-wide numbers (word variants, document frequency, file count, average passage size) were
-        # stored by the updater; only the shortlisted files (and the few edited ones, counted here) are scored.
+        # S3b: corpus-wide numbers were stored by the updater; score the shortlisted + local edited files.
         local = {p: d for p, d in docs.items() if p in fts["local"]}
         variants = {t: set(v) for t, v in fts["variants"].items()}
+        syn_variants = {t: set(v) for t, v in (fts.get("syn_variants") or {}).items()}
+        for t in terms:
+            variants.setdefault(t, set())
+            syn_variants.setdefault(t, set())
         if local:
-            for t, v in variants_of(sorted(set().union(*(set(wc) | set(hw) for _, wc, _, hw, _ in local.values())))).items():
-                variants[t] |= v
+            lvocab = sorted(set().union(*(set(d[1]) | set(d[3]) for d in local.values())))
+            lv, lsv = lexical_wide.wide_term_variants(terms, lvocab)
+            for t in terms:
+                variants[t] |= lv[t]
+                syn_variants[t] |= (lsv[t] - variants[t])
     else:
-        vocab = sorted(set().union(*(set(wc) | set(hw) for _, wc, _, hw, _ in docs.values())))
-        variants = variants_of(vocab)
-    def tf_of(c, h, k=1):
-        return {t: sum(c.get(v, 0) + k * h.get(v, 0) for v in variants[t]) for t in terms}
-    tf = {path: tf_of(wc, hw, npass) for path, (_, wc, npass, hw, _) in docs.items()}
+        vocab = sorted(set().union(*(set(d[1]) | set(d[3]) for d in docs.values())))
+        vset = set(vocab)
+        for bg in sorted(qfused):
+            if bg in vset and bg not in terms:
+                terms.append(bg)
+        variants, syn_variants = lexical_wide.wide_term_variants(terms, vocab)
+
+    def tf_pair_of(c, h, k=1):
+        exact_tf, syn_tf = {}, {}
+        for t in terms:
+            ce = sum(c.get(v, 0) + k * h.get(v, 0) for v in variants[t])
+            cs = sum(c.get(v, 0) + k * h.get(v, 0) for v in syn_variants[t])
+            exact_tf[t] = ce
+            syn_tf[t] = cs
+        return exact_tf, syn_tf
+
+    tf_exact, tf_syn, tf = {}, {}, {}
+    for path, (_, wc, npass, hw, *_rest) in docs.items():
+        ce, cs = tf_pair_of(wc, hw, npass)
+        tf_exact[path] = ce
+        tf_syn[path] = cs
+        tf[path] = {t: ce[t] + lexical_wide.SYN_TF_WEIGHT * cs[t] for t in terms}
+
     if fts:
         lsizes = [size for p in local for _, size, _ in docs[p][4]]
         n = fts["n"] + len(local)
         avg = (fts["size"] + sum(lsizes)) / ((fts["passages"] + len(lsizes)) or 1) or 1
-        dfs = {t: fts["df"].get(t, 0) + sum(1 for p in local if tf[p][t]) for t in terms}
+        dfs = {t: fts["df"].get(t, 0) + sum(1 for p in local if tf[p][t] > 0) for t in terms}
     else:
         n = len(docs)
-        sizes = [size for *_, parts in docs.values() for _, size, _ in parts]
+        sizes = [size for d in docs.values() for _, size, _ in d[4]]
         avg = sum(sizes) / len(sizes) or 1
-        dfs = {t: sum(1 for f in tf.values() if f[t]) for t in terms}
+        dfs = {t: sum(1 for f in tf.values() if f[t] > 0) for t in terms}
     idf = {t: math.log(1 + (n - df + 0.5) / (df + 0.5)) for t, df in dfs.items()}
-    # Words no reviewed file contains (e.g. "time") cannot tell files apart; leave
-    # them out of the coverage total so they do not sink every file.
+    # Words no reviewed file contains cannot tell files apart; leave them out of the coverage total.
     total = sum(idf[t] for t in terms if dfs[t]) or 1
-    scored, pcover, hcover = [], {}, {}
+    scored, pcover, hcover, doc_cover = [], {}, {}, {}
     asked, top_idf = question_dates(question), max(idf.values(), default=0)
-    dated = {t for t in terms if t.isdigit()}  # a number in the question names no kind
-    for path, (ptr, _, _, hw, parts) in docs.items():
+    dated = {t for t in terms if t.isdigit()}
+    for path, (ptr, _, _, hw, parts, fused_head, _heading, _desc, _sha) in docs.items():
+        ce = tf_exact[path]
+        cs = tf_syn[path]
         f = tf[path]
         segs = Path(path).parts
         name, folder, above = (joined_words(set(path_words(x)), qpairs) for x in ([Path(path).stem], segs[-2:-1], segs[:-2]))
-        # The question names the kind of a living record (a word of its name or folder: "medications/current.md",
-        # "meds", "medicines"): that one current list answers it, above dated one-off files of the same kind.
         kinds = set() if asked else {t for t in terms if t not in dated and (plural_forms(t) & name or plural_forms(t) & folder or kind_stem(t)
                  and any(w.startswith(kind_stem(t)) for w in name | folder))}
         living = bool(kinds) and living_record(path)
-        # a living record's kind word counts as covered even when its list never repeats it
-        if sum(idf[t] for t in terms if f[t] or (living and t in kinds)) / total < FALLBACK_MIN_COVERAGE:
+        covered_idf = 0.0
+        for t in terms:
+            if ce[t] > 0 or (living and t in kinds):
+                covered_idf += idf[t]
+            elif cs[t] > 0:
+                covered_idf += lexical_wide.SYN_COV_WEIGHT * idf[t]
+        coverage = covered_idf / total
+        doc_cover[path] = coverage
+        if coverage < lexical_wide.WIDE_MIN_COVERAGE:
             continue
-        # Scored per passage, best passage wins: whole-file BM25 sank a long file
-        # (36 KB medical timeline) whose one passage held every question word.
-        # Two question words side by side in a passage (a phrase: "read the source",
-        # "parent folder") add their weight once more: scattered matches tie often, and a
-        # file stating the phrase was left one slot past the read list.
-        per_passage = [(sum(idf[t] * pf[t] * 2.2 / (pf[t] + 1.2 * (0.25 + 0.75 * size / avg)) for t in terms)
-                        + PHRASE_WEIGHT * sum((idf[a] + idf[b]) / 2 for a, b in qpairs if f"{a[:4]} {b[:4]}" in pairs),
-                        sum(idf[t] for t in terms if pf[t]) / total)
-                       for pf, size, pairs in ((tf_of(c, hw), size, pairs) for c, size, pairs in parts)]
-        bm25, pcover[path] = max(per_passage)
-        hcover[path] = sum(idf[t] for t in terms if any(v in hw for v in variants[t])) / total
-        # Folders match the word itself or its plural only: a stem would make "medications" match every "medical"
-        # folder. A folder further up names a group the file belongs to ("ventures/ai-setup/..."): half the weight.
-        # Name and folder words match exactly or as a plural only: a loose stem made "latest" match "late".
-        bm25 += NAME_WEIGHT * sum(idf[t] * (1 if plural_forms(t) & (name | folder)
-                                            else 0.5 if plural_forms(t) & above else 0) for t in terms)
-        # A date the question names: a file named for it gains as much as a name word; one named for another date loses it.
+        best_bm25 = 0.0
+        best_pcov = 0.0
+        for c, size, pairs in parts:
+            p_ce, p_cs = tf_pair_of(c, hw)
+            s = 0.0
+            p_cov_idf = 0.0
+            for t in terms:
+                if f[t] <= 0:
+                    continue
+                pf = p_ce[t] + lexical_wide.SYN_TF_WEIGHT * p_cs[t]
+                if pf > 0:
+                    s += idf[t] * pf * 2.2 / (pf + 1.2 * (0.25 + 0.75 * size / avg))
+                    p_cov_idf += idf[t] if p_ce[t] > 0 else lexical_wide.SYN_COV_WEIGHT * idf[t]
+            if qpairs and pairs:
+                for a, b in qpairs:
+                    if f"{a[:4]} {b[:4]}" in pairs:
+                        s += 0.5 * (idf[a] + idf[b])
+            p_cov = p_cov_idf / total
+            if (s, p_cov) > (best_bm25, best_pcov):
+                best_bm25, best_pcov = s, p_cov
+        pcover[path] = best_pcov
+        hcover[path] = sum(idf[t] for t in terms
+                           if any(v in hw for v in variants[t]) or any(v in hw for v in syn_variants[t])) / total
+        name_bonus = 0.0
+        for t in terms:
+            pforms = lexical_wide.stem_plural_forms(t)
+            for syn in lexical_wide.GENERAL_SYNONYMS.get(t, ()):
+                pforms |= lexical_wide.stem_plural_forms(syn)
+            if pforms & (name | folder):
+                name_bonus += 2.0 * idf[t]
+            elif pforms & above:
+                name_bonus += 1.0 * idf[t]
+            elif len(t) >= 4 and any(t[:4] in nw or nw in t for nw in name if len(nw) >= 4):
+                name_bonus += 0.75 * idf[t]
+        if qfused and (qfused & fused_head):
+            name_bonus += 2.0 * top_idf
         agree = dates_agree(asked, name_dates(path))
         if agree is not None:
-            bm25 += NAME_WEIGHT * top_idf * (1 if agree else -1)
-        scored.append((round(bm25, 3), path, ptr, living))  # a living record asked for by its kind: lifted below
+            name_bonus += top_idf * (2.0 if agree else -1.5)
+        score = (best_bm25 + name_bonus) * lexical_wide.soft_coverage_factor(coverage)
+        scored.append((round(score, 4), path, ptr, living))
     base_top = max((x[0] for x in scored), default=0)
+    living_set = {p for _s, p, _ptr, lv in scored if lv}
     _STAGE["living"], _STAGE["word_question"] = [p for _s, p, _ptr, lv in scored if lv], question
-    scored = [(round(sc + base_top, 3) if lv else sc, p, ptr) for sc, p, ptr, lv in scored]
+    scored = [(round(sc + base_top, 4) if lv else sc, p, ptr) for sc, p, ptr, lv in scored]
     ranked = sorted(scored, key=lambda x: (-x[0], x[1]))
     _STAGE["word"] = {"terms": terms, "files_searched": len(docs), "passed_coverage": len(scored),
                       "ranked": ranked[:STAGE_LIST_CAP], "all": ranked,
-                      "cover": {p: sum(idf[t] for t in terms if f[t]) / total for p, f in tf.items()},
+                      "cover": doc_cover,
                       "pcover": pcover, "hcover": hcover, "dfs": dfs, "idf": {t: round(v, 2) for t, v in idf.items()},
                       "miss": {p: [t for t in terms if not f[t]] for p, f in tf.items() if p in {r[1] for r in ranked[:10]}}}
-    # A file under 0.55x the best eligible file's score is a weak match: not worth a read slot.
-    # Measured against the best file still eligible, i.e. after routed files are skipped.
-    rest = [r for r in ranked if r[1] not in skip]
-    # A build-cycle run folder (two or more of the cycle's own step receipts) is the working record of one job: its
-    # files restate the note or skill the job produced. They neither set the weak-match floor nor take a read slot
-    # another file above the floor wants. The receipt names come from the cycle's step list, not from here.
-    runs = {d for d in {os.path.dirname(r[1]) for r in rest[:limit * 4]} if is_run_folder(d)}
-    lead = next((r for r in rest if os.path.dirname(r[1]) not in runs), rest[0] if rest else None)
-    floor = min(lead[0], base_top) * FALLBACK_REL_FLOOR if lead else 0  # a lifted living record never raises it
-    keep = [r for r in rest if r[0] >= floor]
-    return ([r for r in keep if os.path.dirname(r[1]) not in runs]
-            + [r for r in keep if os.path.dirname(r[1]) in runs])[:limit]
+    skip_set = set(skip)
+    rest = [r for r in ranked if r[1] not in skip_set]
+    # Diversity cap runs inside the lexical branch ONLY (max_per_folder=4, max_per_series=2).
+    lex_capped = lexical_wide.apply_diversity_cap(
+        rest,
+        max_per_folder=lexical_wide.DIV_MAX_PER_FOLDER,
+        max_per_series=lexical_wide.DIV_MAX_PER_SERIES,
+        top_window=max(limit, lexical_wide.DIV_MIN_WINDOW),
+    )
+    _STAGE["word"]["all"] = lex_capped
+    _STAGE["word"]["ranked"] = lex_capped[:STAGE_LIST_CAP]
+
+    # Optional fail-open frozen hybrid vector branch (minishlab/blink-8M + RRF k=40, 0.5/0.5, NO post-RRF diversity cap).
+    final_pool = lex_capped
+    if hybrid_vec.is_enabled(has_custom_encoder=vec_encoder is not None):
+        ptr_by_path = {p: d[0] for p, d in docs.items()}
+        vec_paths, vtrace = [], {"used": False, "reason": "skipped"}
+        if vec_db is not None:
+            local_set = set(fts["local"]) if fts else set()
+            extra_vec_docs = {}
+            for p in local_set:
+                if p in docs and p not in skip_set:
+                    d = docs[p]
+                    mt = hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1])
+                    extra_vec_docs[p] = (d[0], hybrid_vec.doc_signature(d[8], mt), mt)
+            names_map = {p: connector_names(p) for p in pointers}
+            vec_paths, v_ptrs, vtrace = hybrid_vec.search_index_sqlite(
+                question, vec_db, pointers, vec_who,
+                skip=skip_set | set(extra),
+                out_of_scope_fn=vec_out_of_scope,
+                test_material_fn=lambda path, ptr: prepare_bulk.is_test_material(
+                    path, prepare_bulk.named_exactly(Path(path).name, names_map.get(ptr, set()))),
+                extra_docs=extra_vec_docs,
+                cache_path=vec_cache_path,
+                top_k=hybrid_vec.VEC_TOP_K,
+                encoder=vec_encoder,
+            )
+            ptr_by_path.update(v_ptrs)
+        else:
+            mem_docs = {}
+            for p, d in docs.items():
+                if p in skip_set:
+                    continue
+                mt = hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1])
+                mem_docs[p] = (hybrid_vec.doc_signature(d[8], mt), mt)
+            vec_paths, vtrace = hybrid_vec.search_vector_docs(
+                question, mem_docs,
+                cache_path=vec_cache_path,
+                top_k=hybrid_vec.VEC_TOP_K,
+                encoder=vec_encoder,
+            )
+        _STAGE["hybrid_vec"] = vtrace
+        if vec_paths:
+            lex_paths = [p for _, p, _ in lex_capped[:hybrid_vec.VEC_TOP_K]]
+            fused = hybrid_vec.rrf_fuse(
+                lex_paths, vec_paths,
+                k=hybrid_vec.RRF_K, w_lex=hybrid_vec.W_LEX, w_vec=hybrid_vec.W_VEC,
+                limit=hybrid_vec.VEC_TOP_K,
+            )
+            fused_rows = [(sc, p, ptr_by_path.get(p, "")) for sc, p in fused if p in ptr_by_path]
+            if living_set:
+                # Preserve living-record lift when a living record was explicitly matched by its kind.
+                fused_rows = ([r for r in fused_rows if r[1] in living_set]
+                              + [r for r in fused_rows if r[1] not in living_set])
+            final_pool = fused_rows
+            _STAGE["word"]["all"] = fused_rows
+            _STAGE["word"]["ranked"] = fused_rows[:STAGE_LIST_CAP]
+    else:
+        _STAGE["hybrid_vec"] = {
+            "used": False,
+            "reason": "disabled via SUPERJEV_HYBRID_VEC" if hybrid_vec.env_disabled() else "model2vec unavailable",
+        }
+
+    # Build-cycle run folders stay behind real notes that matched.
+    runs = {d for d in {os.path.dirname(r[1]) for r in final_pool[:limit * 4]} if is_run_folder(d)}
+    if final_pool is lex_capped:
+        # Lexical-only path keeps the weak-match relative floor so passing mentions never steal read slots
+        # (e.g. q28: a passing mention in a long timeline behind a dedicated handout).
+        lead = next((r for r in final_pool if os.path.dirname(r[1]) not in runs), final_pool[0] if final_pool else None)
+        floor = min(lead[0], base_top) * FALLBACK_REL_FLOOR if lead else 0
+        final_pool = [r for r in final_pool if r[0] >= floor]
+    return ([r for r in final_pool if os.path.dirname(r[1]) not in runs]
+            + [r for r in final_pool if os.path.dirname(r[1]) in runs])[:limit]
 
 def confirm(question: str, paths: list):
     """Check each path on its own, in one batched run. Returns ({path: score} for kept files,
@@ -4162,7 +4314,11 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
                         **({"candidates": (icands or []) + held_ix, "read_paths": (fb_paths - vouched) | held_paths}
                            if idx_read else {}),
                         **({"items": fitems, "fts": fts_nums} if fts_nums else {}),
-                        extra=set(edited["secret"]) | held_paths, held=held_found)
+                        extra=set(edited["secret"]) | held_paths, held=held_found,
+                        vec_db=idx_read.db if (idx_read and fts_nums) else None,
+                        vec_who=sorted(who),
+                        vec_cache_path=sdir / hybrid_vec.CACHE_FILENAME,
+                        vec_out_of_scope=other_person)
     edited["secret"] = list(dict.fromkeys(edited["secret"] + held_found))
     held_paths |= set(held_found)
     wpaths = {p: ptr for _, p, ptr in found}

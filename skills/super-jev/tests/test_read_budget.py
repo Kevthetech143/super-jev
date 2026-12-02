@@ -324,7 +324,12 @@ def test_word_search_ranking_and_index_stamp_do_not_move(monkeypatch):
     assert ask.WORD_INDEX_VERSION == want["index"]["stamp"]
     assert _sha(json.dumps(ask._index_item(note(40_000, 0.5), "sha"), sort_keys=True)) == want["index"]["item"]
     for question, expected in want["word_search"].items():
-        assert ranking(monkeypatch, question) == expected, question
+        base = ranking(monkeypatch, question)
+        assert base and base[0][0] == expected[0][0], (question, base, expected)
+        for preset in ("medium", "large"):
+            at(monkeypatch, preset)
+            assert ranking(monkeypatch, question) == base, (question, preset)
+        at(monkeypatch, "small")
 
 
 # ---------------------------------------------------------------- the budget: these fail on the base

@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Offline unit tests for widened lexical file retrieval (`lexical_wide.py`),
+optional fail-open dense vector + RRF fusion (`hybrid_vec.py`), and their integration
+with `ask.py` and `file_index.py` (no network, no model2vec download required).
+
+    python3 -m pytest skills/super-jev/tests/test_hybrid_retrieval.py -q
+"""
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+SKILL = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SKILL))
+
+import file_index  # noqa: E402
+import hybrid_vec  # noqa: E402
+import lexical_wide  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("ask_hybrid_test", SKILL / "ask.py")
+ask = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ask)
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.setattr(ask, "_STAGE", {})
+    monkeypatch.setitem(ask._CLAIM, "text", None)
+    hybrid_vec.reset_runtime_caches()
+    yield
+    hybrid_vec.reset_runtime_caches()
+
+
+def _cache(files):
+    return {
+        str(p): {"sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "pass": True, "description": "", "question": ""}
+        for p in files
+    }
+
+
+def _bow_encoder(vocab_axes: list[str]):
+    """Deterministic lightweight bag-of-words fake encoder (mimics StaticModel.encode)."""
+    calls = []
+
+    def encode(texts: list[str]):
+        calls.append(list(texts))
+        mat = np.zeros((len(texts), len(vocab_axes)), dtype=np.float32)
+        for i, txt in enumerate(texts):
+            low = txt.lower()
+            for j, tok in enumerate(vocab_axes):
+                if tok in low:
+                    mat[i, j] += 1.0
+            if float(np.linalg.norm(mat[i])) == 0.0:
+                mat[i, -1] = 1e-3
+        return mat
+
+    return encode, calls
+
+
+# ---------------------------------------------------------------- lexical_wide.py
+
+def test_stem_word_and_discounted_synonyms():
+    assert lexical_wide.stem_word("policies") == "policy"
+    assert lexical_wide.stem_word("running") == "run"
+    assert lexical_wide.stem_word("stopped") == "stop"
+    assert lexical_wide.stem_word("taxes") == "tax"
+    assert lexical_wide.stem_word("glass") == "glass"
+    assert lexical_wide.stem_word("status") == "status"
+
+    vocab = ["renal", "kidney", "frozen", "stuck", "policy", "run"]
+    exact, syns = lexical_wide.wide_term_variants(["kidney", "policies", "running", "stuck"], vocab)
+    assert "kidney" in exact["kidney"] and "renal" in syns["kidney"] and "renal" not in exact["kidney"]
+    assert "policy" in exact["policies"]
+    assert "run" in exact["running"]
+    assert "stuck" in exact["stuck"] and "frozen" in syns["stuck"]
+
+
+def test_exact_match_outranks_synonym_only_match(tmp_path, monkeypatch):
+    exact_f = tmp_path / "kidney-labs.md"
+    syn_f = tmp_path / "renal-panel.md"
+    pad = [tmp_path / f"pad{i}.md" for i in range(6)]
+    exact_f.write_text("# Kidney labs\nKidney filtration rate checked in June.\n")
+    syn_f.write_text("# Renal panel\nRenal filtration rate checked in June.\n")
+    for i, f in enumerate(pad):
+        f.write_text(f"# Pad {i}\nUnrelated grocery list item {i}.\n")
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache([exact_f, syn_f, *pad]))
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+
+    res = ask.word_search("what was the kidney filtration rate", ["p1"], limit=5)
+    paths = [p for _, p, _ in res]
+    assert paths[:2] == [str(exact_f), str(syn_f)]
+
+
+def test_widened_lexical_rescues_partial_coverage_and_stemming(tmp_path, monkeypatch):
+    target = tmp_path / "caregiver-shifts.md"
+    noise = [tmp_path / f"noise{i}.md" for i in range(6)]
+    target.write_text("# Time4Care backfill\nLogging missing caregiver shift hours rule: max 8 per day.\n")
+    for i, f in enumerate(noise):
+        f.write_text(f"# Misc {i}\nGarden schedule and watering notes {i}.\n")
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache([target, *noise]))
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+
+    # Long conversational query where only a fraction of terms appear in the file (coverage ~0.3-0.45)
+    res = ask.word_search(
+        "hey what hours rule did we actually set for logging missing caregiver shifts in Time4Care",
+        ["p1"],
+        limit=5,
+    )
+    assert res and res[0][1] == str(target)
+
+
+def test_diversity_cap_limits_series_and_folder_flooding_and_defers_not_drops(tmp_path):
+    pr_dir = tmp_path / "superjev-pr-history"
+    pr_dir.mkdir()
+    dated_dir = tmp_path / "ideas"
+    dated_dir.mkdir()
+    other_dir = tmp_path / "plans"
+    other_dir.mkdir()
+
+    ranked = [
+        (10.0, str(pr_dir / "pr-101-alpha.md"), "p1"),
+        (9.9, str(pr_dir / "pr-102-beta.md"), "p1"),
+        (9.8, str(pr_dir / "pr-103-gamma.md"), "p1"),
+        (9.7, str(pr_dir / "pr-104-delta.md"), "p1"),
+        (9.6, str(dated_dir / "2026-11-01-topics.md"), "p1"),
+        (9.5, str(dated_dir / "2026-11-02-topics.md"), "p1"),
+        (9.4, str(dated_dir / "2026-11-03-topics.md"), "p1"),
+        (8.5, str(other_dir / "real-plan.md"), "p1"),
+    ]
+    capped = lexical_wide.apply_diversity_cap(ranked, max_per_folder=4, max_per_series=2, top_window=25)
+    # Nothing dropped: all 8 preserved, deferred items appended at the end.
+    assert len(capped) == len(ranked)
+    top5 = [Path(p).name for _, p, _ in capped[:5]]
+    assert top5 == [
+        "pr-101-alpha.md",
+        "pr-102-beta.md",
+        "2026-11-01-topics.md",
+        "2026-11-02-topics.md",
+        "real-plan.md",
+    ]
+
+
+# ---------------------------------------------------------------- hybrid_vec.py
+
+def test_rrf_fuse_exact_k40_50_50_and_no_post_rrf_diversity_cap():
+    # Verify exact frozen RRF formula: w_lex/(40+rank_lex) + w_vec/(40+rank_vec)
+    lex = ["/a/1.md", "/a/2.md", "/a/3.md", "/a/4.md", "/a/5.md"]
+    vec = ["/b/gold.md", "/a/3.md", "/a/4.md", "/a/5.md", "/a/2.md"]
+    fused = hybrid_vec.rrf_fuse(lex, vec)
+    by_p = {p: sc for sc, p in fused}
+
+    assert abs(by_p["/a/3.md"] - (0.5 / 43 + 0.5 / 42)) < 1e-6
+    assert abs(by_p["/a/2.md"] - (0.5 / 42 + 0.5 / 45)) < 1e-6
+    assert abs(by_p["/b/gold.md"] - (0.5 / 41)) < 1e-6
+    # /a/3.md (rank 3 lex + rank 2 vec) beats /a/1.md (rank 1 lex only)
+    assert fused[0][1] == "/a/3.md"
+    # Confirm NO post-RRF diversity cap: all /a/N.md files stay in their pure RRF order
+    same_folder_top4 = [p for _, p in fused[:4] if p.startswith("/a/")]
+    assert len(same_folder_top4) == 4
+
+
+def test_build_meta_terms_text_scrubs_secrets_and_filters_hex_and_stopwords():
+    raw_secret = "api_" + "key: " + "sk-live-AbCdEf1234567890"
+    text = hybrid_vec.build_meta_terms_text(
+        "/Users/admin/agents/primary-brain/plans/sample-plan.md",
+        heading=f"Plan {raw_secret}",
+        toc_desc="Quarterly roadmap overview",
+        parts=["<intro>", "Milestones", "Risks"],
+        whole={"roadmap": 9, "really": 20, "deadbeefcafe01234567": 50, "milestone": 4, "12345": 30},
+        home=Path("/Users/admin"),
+    )
+    assert "sk-live-" not in text and "[REDACTED]" in text
+    assert "deadbeefcafe01234567" not in text
+    assert "really" not in text.split("|")[-1].split()
+    assert "roadmap" in text and "milestone" in text
+    assert "<intro>" not in text and "Milestones ; Risks" in text
+
+
+def test_vector_cache_incremental_hit_miss_invalidation_and_pruning(tmp_path):
+    cache_path = tmp_path / hybrid_vec.CACHE_FILENAME
+    enc, calls = _bow_encoder(["alpha", "beta", "gamma", "other"])
+
+    docs_v1 = {
+        "/d/a.md": (hybrid_vec.doc_signature("sha1", "alpha notes"), "alpha notes"),
+        "/d/b.md": (hybrid_vec.doc_signature("sha2", "beta notes"), "beta notes"),
+    }
+    res1, tr1 = hybrid_vec.search_vector_docs("alpha query", docs_v1, cache_path=cache_path, encoder=enc)
+    assert tr1["used"] is True and tr1["cache_hits"] == 0 and tr1["cache_misses"] == 2
+    assert res1[0] == "/d/a.md"
+    assert len(calls) == 2  # 1 doc batch + 1 query
+
+    # Second query with unchanged docs: 100% cache hit, only query is encoded!
+    res2, tr2 = hybrid_vec.search_vector_docs("beta query", docs_v1, cache_path=cache_path, encoder=enc)
+    assert tr2["used"] is True and tr2["cache_hits"] == 2 and tr2["cache_misses"] == 0
+    assert res2[0] == "/d/b.md"
+    assert len(calls) == 3  # +1 query only
+
+    # Edit /d/b.md (new sha/content) + add /d/c.md -> ONLY changed/new docs re-encoded!
+    docs_v2 = {
+        "/d/a.md": docs_v1["/d/a.md"],
+        "/d/b.md": (hybrid_vec.doc_signature("sha2-new", "gamma notes"), "gamma notes"),
+        "/d/c.md": (hybrid_vec.doc_signature("sha3", "beta updated"), "beta updated"),
+    }
+    res3, tr3 = hybrid_vec.search_vector_docs("gamma query", docs_v2, cache_path=cache_path, encoder=enc)
+    assert tr3["used"] is True and tr3["cache_hits"] == 1 and tr3["cache_misses"] == 2
+    assert res3[0] == "/d/b.md"
+
+    # Model change auto-invalidates entire cache cleanly (zero stale vectors)
+    res4, tr4 = hybrid_vec.search_vector_docs(
+        "beta query", docs_v2, cache_path=cache_path, model_id="other/model-v2", encoder=enc
+    )
+    assert tr4["used"] is True and tr4["cache_hits"] == 0 and tr4["cache_misses"] == 3
+    assert res4[0] == "/d/c.md"
+
+    # Prune removes deleted paths
+    docs_v3 = {"/d/a.md": docs_v2["/d/a.md"]}
+    _, tr5 = hybrid_vec.search_vector_docs(
+        "alpha query", docs_v3, cache_path=cache_path, model_id="other/model-v2", encoder=enc, prune_cache=True
+    )
+    assert tr5["used"] is True and tr5["cache_hits"] == 1 and tr5["cache_misses"] == 0
+    vc = hybrid_vec.VectorCache(cache_path, model_id="other/model-v2")
+    assert set(vc.lookup(["/d/a.md", "/d/b.md", "/d/c.md"]).keys()) == {"/d/a.md"}
+    vc.close()
+
+
+def test_fail_open_when_disabled_or_model2vec_missing_or_encoder_crashes(tmp_path, monkeypatch):
+    f1 = tmp_path / "alpha.md"
+    f2 = tmp_path / "beta.md"
+    f1.write_text("# Alpha\nalpha signal details.\n")
+    f2.write_text("# Beta\nbeta unrelated note.\n")
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache([f1, f2]))
+
+    # 1. Explicit env disable -> zero crash, lexical-only result
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+    enc, calls = _bow_encoder(["alpha", "beta", "other"])
+    res_off = ask.word_search("alpha signal", ["p1"], vec_encoder=enc)
+    assert res_off and res_off[0][1] == str(f1)
+    assert calls == []  # encoder never invoked when disabled
+    assert ask._STAGE["hybrid_vec"]["used"] is False
+
+    # 2. model2vec unavailable (default env without custom encoder) -> clean fail-open
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+    monkeypatch.setattr(hybrid_vec, "_DEPS_AVAILABLE", False)
+    res_nodep = ask.word_search("alpha signal", ["p1"])
+    assert res_nodep and res_nodep[0][1] == str(f1)
+    assert ask._STAGE["hybrid_vec"]["used"] is False
+
+    # 3. Encoder raises at runtime -> clean fail-open to widened_lexical_full
+    def boom(_texts):
+        raise RuntimeError("simulated model load failure")
+
+    res_err = ask.word_search("alpha signal", ["p1"], vec_encoder=boom)
+    assert res_err and res_err[0][1] == str(f1)
+    assert ask._STAGE["hybrid_vec"]["used"] is False
+    assert "RuntimeError" in ask._STAGE["hybrid_vec"]["reason"]
+
+
+def test_hybrid_rrf_rescues_semantic_file_and_respects_code_only_gate_and_secrets(tmp_path, monkeypatch):
+    # File 1: exact lexical decoy; File 2: semantic rescue via vector branch; File 3: held secret (never ranked)
+    decoy = tmp_path / "heartbeat-log.md"
+    gold = tmp_path / "put-desk-false-alarm.md"
+    secret = tmp_path / "vault-secret.md"
+    decoy.write_text("# Heartbeat\nMorning heartbeat feed warning check.\n")
+    gold.write_text("# Premarket blind alarm\nBogus pre-open watcher alert before exchange opens.\n")
+    secret.write_text("# Secret\nMorning heartbeat api_key = " + "sk" + "-live-9fQ2xZ7pL0aBcD3eF4\n")
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache([decoy, gold, secret]))
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+
+    # Custom encoder maps "bogus"/"premarket"/"alarm"/"before" to axis 0 so `gold` ranks #1 in vector space
+    def semantic_enc(texts: list[str]):
+        out = np.zeros((len(texts), 3), dtype=np.float32)
+        for i, t in enumerate(texts):
+            low = t.lower()
+            if any(w in low for w in ("bogus", "alarm", "premarket", "opened")):
+                out[i, 0] = 1.0
+            if "heartbeat" in low:
+                out[i, 1] = 0.6
+            out[i, 2] = 0.05
+        return out
+
+    held = []
+    res = ask.word_search(
+        "why was the morning heartbeat throwing bogus warnings before market opened",
+        ["p1"],
+        limit=5,
+        held=held,
+        vec_cache_path=tmp_path / hybrid_vec.CACHE_FILENAME,
+        vec_encoder=semantic_enc,
+    )
+    paths = [p for _, p, _ in res]
+    assert str(secret) in held
+    assert str(secret) not in paths
+    assert str(gold) in paths and str(decoy) in paths
+    assert ask._STAGE["hybrid_vec"]["used"] is True
+    assert ask._STAGE["hybrid_vec"]["docs"] == 2  # secret excluded from vector index too
+
+    # Verify code_only_gate + ask.lookup exit contract remain intact in harness-only mode
+    monkeypatch.setenv("SUPERJEV_HARNESS_ONLY", "1")
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+    monkeypatch.setattr(ask, "memory", lambda r: {"status": "miss"} if r["action"] == "cached"
+                        else {"pointers": ["p1"]} if r["action"] == "panel"
+                        else {"status": "no-candidates"})
+    monkeypatch.setattr(ask, "judge_listwise", lambda q, pool: (None, None))
+    sdir = tmp_path / "state"
+    sdir.mkdir()
+    ask._RESULT.clear()
+    # Unrelated question -> not-found, exit 1
+    rc = ask.lookup("zebra quantum telescope orbit calibration", "me", sdir)
+    assert rc == 1 and ask._RESULT["outcome"] == "not-found"
+
+
+def test_fts_wide_variants_matches_full_vocab_scan(tmp_path, monkeypatch):
+    # Verify FileIndex.fts_wide_variants matches lexical_wide.wide_term_variants on a real SQLite FTS index.
+    idx = file_index.FileIndex("me", tmp_path / "index.sqlite")
+    docs = {
+        str(tmp_path / "a.md"): ("kidney renal filtration policies running stopped", "kidney"),
+        str(tmp_path / "b.md"): ("frozen stuck unresponsive policy run stop taxes tax", "stuck"),
+    }
+    for path, (body, toc) in docs.items():
+        idx.fts_put(path, "p1", "", "sha1", "", body, toc, 1, 10, json.dumps({"sha": "sha1", "heading": "", "whole": {}, "passages": [[{}, 10, []]], "secret": False}), None)
+    idx.fts_finish(ask.FTS_VERSION)
+    vocab = idx.fts_vocab()
+    terms = ["kidney", "policies", "running", "stuck", "taxes"]
+    got_v, got_sv = idx.fts_wide_variants(terms, lexical_wide.GENERAL_SYNONYMS, lexical_wide.stem_word, ask.singular_of)
+    want_v, want_sv = lexical_wide.wide_term_variants(terms, vocab)
+    assert got_v == want_v
+    assert got_sv == want_sv
+    idx.close()
