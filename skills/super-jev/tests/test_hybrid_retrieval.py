@@ -539,3 +539,72 @@ def test_distinguishing_qualifiers_not_dropped_as_stopwords(tmp_path, monkeypatc
         got = [Path(p).name for _, p, _ in ask.word_search(q, ["p1"])]
         assert got and got[0] == want_name, (q, got)
         assert unwanted_name not in got, (q, got)
+
+
+def test_hybrid_pre_rrf_lexical_floor_drops_weak_single_term_noise_while_keeping_semantic_rescue(tmp_path, monkeypatch):
+    """A weak lexical tail match (< 25% of top lexical score) with cosine=0 must NOT borrow
+    lexical rank 2 in RRF and leak past HYBRID_REL_FLOOR; true semantic rescues still enter via vec_paths."""
+    kidney = tmp_path / "kidney.md"
+    kidney.write_text("# Kidney labs\nEstimated kidney filtration rate eGFR 92 mL/min.\n")
+    mortgage = tmp_path / "mortgage.md"
+    mortgage.write_text("# Home loan\nFixed 30-year mortgage interest rate is 6.25 percent.\n")
+    renal_panel = tmp_path / "renal_panel.md"
+    renal_panel.write_text("# Nephrology checkup\nCreatinine clearance 1.0 mg/dL, normal urine albumin.\n")
+    filler_a = tmp_path / "groceries.md"
+    filler_a.write_text("# Groceries\nApples bananas oats.\n")
+    filler_b = tmp_path / "garden.md"
+    filler_b.write_text("# Garden\nWater tomatoes every morning.\n")
+
+    docs = [kidney, mortgage, renal_panel, filler_a, filler_b]
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs))
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+
+    # First prove mortgage.md IS a weak lexical-only match (dropped by FALLBACK_REL_FLOOR=0.55)
+    # when vector search is off, and check its relative score ratio is far below HYBRID_LEX_REL_FLOOR (0.25).
+    monkeypatch.setenv("SUPERJEV_HYBRID_VEC", "0")
+    lex_only = ask.word_search("what is my kidney filtration rate", ["p1"])
+    assert [Path(p).name for _, p, _ in lex_only] == ["kidney.md"]
+    all_lex = {Path(p).name: sc for sc, p, _ in ask._STAGE["word"]["all"]}
+    assert "mortgage.md" in all_lex
+    assert all_lex["mortgage.md"] < all_lex["kidney.md"] * hybrid_vec.HYBRID_LEX_REL_FLOOR
+
+    # Now enable hybrid with an encoder where:
+    # - kidney.md has high cosine (~0.95) with query
+    # - renal_panel.md has high cosine (~0.85) with query (true semantic rescue, zero lexical match)
+    # - mortgage.md has cosine 0.0 (orthogonal, incidental "rate" match only)
+    monkeypatch.delenv("SUPERJEV_HYBRID_VEC", raising=False)
+
+    def _enc(texts):
+        rows = []
+        for t in texts:
+            tl = t.lower()
+            if "kidney" in tl or "filtration" in tl:
+                rows.append([1.0, 0.0, 0.0, 0.0])
+            elif "nephrology" in tl or "creatinine" in tl:
+                rows.append([0.85, 0.5268, 0.0, 0.0])
+            elif "mortgage" in tl:
+                rows.append([0.0, 0.0, 1.0, 0.0])
+            else:
+                rows.append([0.0, 0.0, 0.0, 1.0])
+        return np.array(rows, dtype=np.float32)
+
+    # Case A: without renal_panel (only kidney + mortgage + fillers): mortgage MUST NOT leak!
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache([kidney, mortgage, filler_a, filler_b]))
+    got_a = ask.word_search(
+        "what is my kidney filtration rate", ["p1"],
+        vec_cache_path=tmp_path / "vec_a.sqlite",
+        vec_encoder=_enc,
+    )
+    assert [Path(p).name for _, p, _ in got_a] == ["kidney.md"]
+
+    # Case B: with renal_panel present: kidney ranks #1, renal_panel IS rescued semantically, mortgage stays excluded!
+    monkeypatch.setattr(ask, "load_cache_files", lambda ptr: _cache(docs))
+    got_b = ask.word_search(
+        "what is my kidney filtration rate", ["p1"],
+        vec_cache_path=tmp_path / "vec_b.sqlite",
+        vec_encoder=_enc,
+    )
+    names_b = [Path(p).name for _, p, _ in got_b]
+    assert names_b[0] == "kidney.md"
+    assert "renal_panel.md" in names_b
+    assert "mortgage.md" not in names_b
