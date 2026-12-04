@@ -3075,7 +3075,7 @@ def scan_stamp() -> str:
     if not _SCAN_STAMP:
         h = hashlib.sha256()
         here = Path(__file__).resolve().parent
-        for n in ("prepare_bulk.py", "secret_patterns.json"):
+        for n in ("prepare_bulk.py", "secret_patterns.json", "toc_search.py"):  # toc_search: which sections a hold withholds
             try:
                 h.update((here / n).read_bytes())
             except OSError:
@@ -3226,6 +3226,8 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
     # item_cache: with the FTS path (no index_path) the unvouched files' word items still persist between asks, in a
     # separate file, valid only for the sha of the bytes just read (so the secret scan runs once per sha, not per ask).
     cache = _load_word_index(item_cache) if item_cache and index_path is None else {}
+    if len(cache) > 40000:
+        cache = {}  # bounded: never-used entries (deleted files) cannot grow the file without end; it refills
     cdirty = False
     for ptr, path, entry in (candidate_files(pointers, done=docs) if candidates is None else candidates):
         if path in docs:
