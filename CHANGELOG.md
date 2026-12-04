@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Harness-only connects and refreshes use the free built-in writer automatically (no paid judge call).** When `SUPERJEV_HARNESS_ONLY=1` or any served principal's `settings.json` sets `"harness_only": true`, `prepare_bulk.py` (and therefore `refresh_changed.py` and `auto_heal.py`) in default `auto` writer mode now selects the local `builtin` writer without overwriting the pointer's recorded writer, and skips `--findability` judge searches. Also fixed a bug where a `--writer builtin` (or harness-only) run resumed stale model drafts from `<pointer>-drafts.json`, which mismatched the quote check and fell through to the paid judge gate. Tests: `skills/super-jev/tests/test_prepare_harness_only.py`.
+- **Harness-only connects and refreshes use the free built-in writer automatically (no paid judge call).** When `SUPERJEV_HARNESS_ONLY=1` or any served principal's `settings.json` sets `"harness_only": true`, `prepare_bulk.py` (and therefore `refresh_changed.py` and `auto_heal.py`) sets `SUPERJEV_HARNESS_ONLY=1` for the run, selects the local `builtin` writer (covering default `auto`, `SUPERJEV_WRITER_COMMAND`, and replayed recorded model writers without overwriting the pointer's recorded recipe), refuses explicit CLI `--writer claude` / `--writer-command`, and skips `--findability` judge searches. Also fixed two built-in leak bugs: `use_builtin` now ignores stale model drafts in `<pointer>-drafts.json` and rejects mid-run file edits locally instead of falling through to the paid judge gate. Tests: `skills/super-jev/tests/test_prepare_harness_only.py`.
 
 ## 1.0.151 — 2026-12-02
 
@@ -208,8 +208,6 @@
 - `skills/super-jev/scripts/scale_harness.py` builds a synthetic corpus of any size with a stub judge, to measure how an ask's local time grows with the number of files. It also runs on Python 3.10.
 
 ## Unreleased
-
-- **Harness-only connects and refreshes use the free built-in writer automatically (no paid judge call).** When `SUPERJEV_HARNESS_ONLY=1` or any served principal's `settings.json` sets `"harness_only": true`, `prepare_bulk.py` (and therefore `refresh_changed.py` and `auto_heal.py`) in default `auto` writer mode now selects the local `builtin` writer without overwriting the pointer's recorded writer, and skips `--findability` judge searches. Also fixed a bug where a `--writer builtin` (or harness-only) run resumed stale model drafts from `<pointer>-drafts.json`, which mismatched the quote check and fell through to the paid judge gate. Tests: `skills/super-jev/tests/test_prepare_harness_only.py`.
 
 - Index read path (`SUPERJEV_INDEX=1`) no longer loses an answer: it answers only for a pointer it holds completely and currently (same generation as the registry, files held, not stale); every other pointer is served by today's path in the same ask, named in the trace as `index.fallback.pointers`. A walk of a folder by one pointer no longer takes file rows away from another pointer that reviewed them, and an ask that meets the updater's lock on the index reads today's path instead of failing.
 

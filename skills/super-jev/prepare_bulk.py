@@ -2039,6 +2039,18 @@ def harness_only_principals(principals: list[str]) -> bool:
 
 def run(a) -> int:
     """One connect (or --list) as text mode prints it; --json reads the same rows."""
+    prev_ho_env = os.environ.get("SUPERJEV_HARNESS_ONLY")
+    try:
+        return _run_impl(a)
+    finally:
+        if prev_ho_env is None:
+            os.environ.pop("SUPERJEV_HARNESS_ONLY", None)
+        else:
+            os.environ["SUPERJEV_HARNESS_ONLY"] = prev_ho_env
+
+
+def _run_impl(a) -> int:
+    """Inner implementation of run(a) with SUPERJEV_HARNESS_ONLY restored on exit."""
     if a.json and a.list:
         return refuse("usage", "--json covers a connect only; --list prints its own table")
     if a.list:
@@ -2061,6 +2073,7 @@ def run(a) -> int:
 
     if a.watch or a.unwatch:
         return watch_cmd(a)
+    explicit_model_writer = (a.writer == "claude") or bool(a.writer_command)
     try:
         ext = getattr(a, "ext", None)
         if ext:
@@ -2094,8 +2107,16 @@ def run(a) -> int:
         return refuse("usage", "--writer-command must name a command")
 
     harness_only = harness_only_principals(a.principals)
-    use_builtin = a.writer == "builtin" or (
-        a.writer == "auto" and not writer_command and (harness_only or not shutil.which("claude"))
+    if harness_only and explicit_model_writer:
+        return refuse(
+            "harness_only",
+            "a model writer (--writer claude / --writer-command) requires the judge, which is disabled "
+            "by harness_only; omit those flags or pass --writer builtin",
+        )
+    if harness_only:
+        os.environ["SUPERJEV_HARNESS_ONLY"] = "1"
+    use_builtin = a.writer == "builtin" or harness_only or (
+        a.writer == "auto" and not writer_command and not shutil.which("claude")
     )
     if use_builtin:
         why = ("" if a.writer == "builtin"
@@ -2368,11 +2389,16 @@ def run(a) -> int:
         # Stage 1: gate the description alone -- exactly the pre-labels claim. A label
         # problem must never cost a file its place; only a description problem does.
         desc = d["description"].strip()
-        if use_builtin and d["description"] == builtin_writer([excerpt(p)])[str(p)]["description"]:
+        if use_builtin:
             # A built-in description is only the file's own headings and words, quoted; rebuilding
             # it from the file proves that exactly. The judge scored such quotes 0.29-0.89, so a
-            # plain note could fall under the line and be set aside for no real reason.
-            v = {"state": "QUOTED", "confidence": None}
+            # plain note could fall under the line and be set aside for no real reason. If the file
+            # changed on disk between drafting and checking, reject it here instead of falling
+            # through to the paid judge.
+            if d["description"] == builtin_writer([excerpt(p)])[str(p)]["description"]:
+                v = {"state": "QUOTED", "confidence": None}
+            else:
+                v = {"state": "CHANGED", "reason": "file changed during built-in check"}
         elif packed.get(str(p)):
             v = packed[str(p)][0]
         else:
@@ -2409,8 +2435,9 @@ def run(a) -> int:
                              "verdict": v["state"], "confidence": v.get("confidence"), "pass": False,
                              "reason": v.get("reason"), "labels_ok": False,
                              "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-            print(f"  {v['state']:14}{v.get('confidence', ''):>5}  {relstr(p, roots)}")
-            reject(p, f"{v['state']} {v.get('confidence', '')} {v.get('reason', '')}".strip(),
+            conf_str = "" if v.get("confidence") is None else v.get("confidence")
+            print(f"  {v['state']:14}{conf_str:>5}  {relstr(p, roots)}")
+            reject(p, f"{v['state']} {conf_str} {v.get('reason') or ''}".strip(),
                    f"the description check did not pass ({v['state']})", v)
             continue
 
