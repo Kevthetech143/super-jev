@@ -216,9 +216,10 @@ def wide_term_variants(
             lo = (4 * lt + 5) // 6
             hi = (6 * lt) // 4
             grams = {t[i:i + 2] for i in range(lt - 1)}
+            has_gram = re.compile("|".join(re.escape(g) for g in grams)).search  # any(g in w ...), one C-level scan
             near_pool = [
                 w for ln in range(lo, hi + 1) for w in by_len.get(ln, ())
-                if any(g in w for g in grams)
+                if has_gram(w)
             ]
             if near_pool:
                 v.update(difflib.get_close_matches(t, near_pool, n=3, cutoff=0.80))
