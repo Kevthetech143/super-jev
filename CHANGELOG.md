@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 1.0.152 — 2026-12-03
+
+- **Ask speed: persist FTS-path word items and edited-file secret verdicts.** Unvouched files on the FTS ask path now persist in a bounded cache keyed by path+sha (named by secret-scan code hash) instead of rebuilding `_index_item` and `has_secret` on every ask, edited-file secret verdicts are cached by content, and `fts_rows` skips edited files (PR 430).
 - **Harness-only connects and refreshes use the free built-in writer automatically (no paid judge call).** When `SUPERJEV_HARNESS_ONLY=1` or any served principal's `settings.json` sets `"harness_only": true`, `prepare_bulk.py` (and therefore `refresh_changed.py` and `auto_heal.py`) sets `SUPERJEV_HARNESS_ONLY=1` for the run, selects the local `builtin` writer (covering default `auto`, `SUPERJEV_WRITER_COMMAND`, and replayed recorded model writers without overwriting the pointer's recorded recipe), refuses explicit CLI `--writer claude` / `--writer-command`, and skips `--findability` judge searches. Also fixed two built-in leak bugs: `use_builtin` now ignores stale model drafts in `<pointer>-drafts.json` and rejects mid-run file edits locally instead of falling through to the paid judge gate. Tests: `skills/super-jev/tests/test_prepare_harness_only.py`.
 
 ## 1.0.151 — 2026-12-02
