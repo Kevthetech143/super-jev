@@ -36,9 +36,11 @@ _rc_spec.loader.exec_module(rc)
 
 
 @pytest.fixture(autouse=True)
-def _claude_cli_present(monkeypatch):
-    # --writer auto falls back to builtin when no claude CLI is on PATH (as on CI);
-    # these tests exercise the model-writer path, so pretend the CLI is installed.
+def _claude_cli_present(monkeypatch, tmp_path):
+    # --writer auto falls back to builtin when no claude CLI is on PATH (as on CI) or when
+    # a principal's settings.json enables harness_only; isolate state dir and pretend the CLI is installed.
+    monkeypatch.setenv("SUPERJEV_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("SUPERJEV_HARNESS_ONLY", raising=False)
     real_which = pb.shutil.which
     monkeypatch.setattr(pb.shutil, "which",
                         lambda name, *a, **k: "/usr/bin/claude" if name == "claude" else real_which(name, *a, **k))
