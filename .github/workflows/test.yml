@@ -43,7 +43,8 @@ jobs:
   # A stock Mac ships Python 3.9. setup.py is the one door that tells it how to get 3.10 or newer,
   # so it has to run there and print the steps, not die with a traceback.
   setup-on-python-3-9:
-    runs-on: ubuntu-latest
+    # ubuntu-latest is 26.04, which has no Python 3.9 build; pin to 24.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0

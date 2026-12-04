@@ -2387,7 +2387,7 @@ def edited_readable(path: str, ptr: str, entry, raw: bytes, text: str) -> bool:
 def _edited_readable(path: str, ptr: str, entry, raw: bytes, text: str) -> bool:
     return (isinstance(entry, dict) and bool(entry.get("pass")) and bool(entry.get("sha256"))
             and len(raw) <= prepare_bulk.CEILING_BYTES
-            and clean_text(text, path) is not None
+            and _clean_ok(text, path, raw)
             and (bool(entry.get("local")) or refresh_would_admit(path, ptr)))  # a local row's scope is the set's listed files
 
 
@@ -2410,10 +2410,46 @@ _STAT_MEMOS: dict = {}  # memo file path -> StatSha (one per file, shared by eve
 _ACTIVE_MEMO = [None]
 
 
+_CLEAN = {"file": None, "data": None, "dirty": False}  # persistent {"sha|path": clean_text(...) is not None}
+
+
+def _clean_ok(text: str, path: str, raw: bytes) -> bool:
+    """clean_text(text, path) is not None (the file may be read, no whole-file secret hold), remembered across asks per
+    content sha + path, in a file named for the secret scan's version. Same answer as the scan; an unchanged file skips it."""
+    f = _CLEAN["file"]
+    if f is None:
+        return clean_text(text, path) is not None
+    if _CLEAN["data"] is None:
+        try:
+            d = json.loads(Path(f).read_text())
+        except (OSError, ValueError):
+            d = {}
+        _CLEAN["data"] = d if isinstance(d, dict) and len(d) < 50000 else {}
+    key = hashlib.blake2b(raw, digest_size=32).hexdigest() + "|" + path  # content-addressed; not the stat memo's sha256, so a verdict never rides a file sha
+    v = _CLEAN["data"].get(key)
+    if not isinstance(v, bool):
+        v = _CLEAN["data"][key] = clean_text(text, path) is not None
+        _CLEAN["dirty"] = True
+    return v
+
+
+def _flush_clean_memo() -> None:
+    f = _CLEAN["file"]
+    if f is not None and _CLEAN["dirty"] and _CLEAN["data"] is not None:
+        try:
+            tmp = Path(f).with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(_CLEAN["data"]))
+            tmp.replace(f)
+            _CLEAN["dirty"] = False
+        except OSError:
+            pass  # best effort: an unsaved memo is just recomputed
+
+
 def use_stat_memo(principal: str):
     """Point the stat-keyed sha memo (file_index.StatSha, stat-sha.sqlite in this principal's state dir) at `principal`:
     read_sha, edited_held, the TOC corpus build and the engine's panel snapshot all share it. Works with the
     index flag off. SUPERJEV_STAT_MEMO=0 turns it off (every file is read, as before)."""
+    _CLEAN.update(file=str(state_dir(principal) / f"clean-ok-{scan_stamp()}.json"), data=None, dirty=False)
     if os.environ.get("SUPERJEV_STAT_MEMO", "1").strip().lower() in ("0", "off", "false", "no"):
         _ACTIVE_MEMO[0] = None
         _engine_sha_hook(None)
@@ -2434,6 +2470,7 @@ def _engine_sha_hook(memo):
 
 
 def flush_stat_memo() -> None:
+    _flush_clean_memo()
     if _ACTIVE_MEMO[0] is not None:
         _ACTIVE_MEMO[0].flush()
 
@@ -2560,7 +2597,7 @@ def edited_held(pointers: list, exclude=(), reads=None) -> dict:
         if edited_readable(path, ptr, entry, raw, text):
             done.add(path)
             continue
-        why.setdefault(path, "secret" if clean_text(text, path) is None else "stuck" if (
+        why.setdefault(path, "secret" if not _clean_ok(text, path, raw) else "stuck" if (
             len(raw) > prepare_bulk.CEILING_BYTES or not refresh_would_admit(path, ptr)) else "refresh")
     flush_stat_memo()
     out = {"secret": [], "stuck": [], "refresh": []}
@@ -3030,6 +3067,25 @@ def _index_sync(principal: str, sdir: Path) -> int:
 # pointer entry and are added at ask time), passage sizes and 4-letter pair keys, kept per path and
 # valid only for the sha it was built from. Only text that passed word_search's gate is ever indexed.
 WORD_INDEX_FILE = "word-index.json"
+_SCAN_STAMP: list = []
+
+def scan_stamp() -> str:
+    """Short hash of the secret scan's code and patterns. Caches of a scan verdict carry it in their file name: a changed
+    scan starts a fresh cache, so no old 'not secret' verdict outlives the rule that made it."""
+    if not _SCAN_STAMP:
+        h = hashlib.sha256()
+        here = Path(__file__).resolve().parent
+        for n in ("prepare_bulk.py", "secret_patterns.json", "toc_search.py"):  # toc_search: which sections a hold withholds
+            try:
+                h.update((here / n).read_bytes())
+            except OSError:
+                h.update(b"?")
+        _SCAN_STAMP.append(h.hexdigest()[:10])  # once per process: the files cannot change under a running ask
+    return _SCAN_STAMP[0]
+
+def word_item_cache_file() -> str:
+    """FTS-path asks keep the word items of files the index does not vouch for (keyed by path+sha) in their own file."""
+    return f"word-item-cache-{scan_stamp()}.json"
 # The stamp covers everything that decides a stored token: tokenizer version and pattern, stopwords
 # (they shape the pair keys), passage size. Any change makes old entries invalid.
 WORD_INDEX_TOKENIZER = 3  # WORDS_VERSION as of this stamp; kept apart so a pointer-words bump does not re-index every file
@@ -3141,7 +3197,7 @@ def is_run_folder(folder: str) -> bool:
 
 def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), extra=(),
                 reads=None, index_path=None, candidates=None, items=None, fts=None, read_paths=(), held=None,
-                *, vec_db=None, vec_pointers=None, vec_who=(), vec_cache_path=None, vec_out_of_scope=None, vec_encoder=None) -> list:
+                item_cache=None, *, vec_db=None, vec_pointers=None, vec_who=(), vec_cache_path=None, vec_out_of_scope=None, vec_encoder=None) -> list:
     """Local, no provider calls: [(score, path, pointer)] of the principal's reviewed
     files best matching the question (`widened_lexical_full`, plus optional fail-open
     `minishlab/blink-8M` RRF k=40, w_lex=0.5, w_vec=0.5 when model2vec is available and
@@ -3167,6 +3223,12 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
     qkeys_s = {f"{a[:4]} {b[:4]}" for a, b in qpairs}
     index = items if items is not None else _load_word_index(index_path) if index_path else {}
     dirty = False
+    # item_cache: with the FTS path (no index_path) the unvouched files' word items still persist between asks, in a
+    # separate file, valid only for the sha of the bytes just read (so the secret scan runs once per sha, not per ask).
+    cache = _load_word_index(item_cache) if item_cache and index_path is None else {}
+    if len(cache) > 40000:
+        cache = {}  # bounded: never-used entries (deleted files) cannot grow the file without end; it refills
+    cdirty = False
     for ptr, path, entry in (candidate_files(pointers, done=docs) if candidates is None else candidates):
         if path in docs:
             continue
@@ -3192,13 +3254,18 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                     continue  # never reviewed at a known version, or a refresh would hold it
                 changed.append(path)
             item = index.get(path)
+            if not _valid_item(item, sha) and cache:
+                item = cache.get(path)
             if not _valid_item(item, sha):
                 if text is None:
                     text = raw.decode("utf-8", "replace")
-                item = _index_item(text, sha, bool(index_path or qkeys_s))
+                item = _index_item(text, sha, bool(index_path or item_cache or qkeys_s))
                 if index_path:
                     index[path] = item
                     dirty = True
+                elif item_cache:
+                    cache[path] = item
+                    cdirty = True
             if item.get("secret") and sha == entry.get("sha256"):  # reviewed bytes the secret scan now holds
                 if held is not None:
                     held.append(path)
@@ -3215,6 +3282,8 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                       item["heading"], str(entry.get("description") or ""), str(item.get("sha") or entry.get("sha256") or ""))
     if dirty and index_path:
         _save_word_index(index_path, index)
+    if cdirty:
+        _save_word_index(item_cache, cache)
     if not docs:
         return []
     _STAGE["word_changed"] = changed[:STAGE_LIST_CAP]
@@ -3240,11 +3309,14 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
         if qfused:
             _merge_fused_variants(variants, syn_variants, qfused & set(vocab), _fused_bigram_parents(question))
 
+    allv = set().union(*variants.values(), *syn_variants.values())  # only a word of some variant can add to a count
+
     def tf_pair_of(c, h, k=1):
         exact_tf, syn_tf = {}, {}
+        seen = (c.keys() & allv) | (h.keys() & allv)  # same sums as over every variant: the rest add 0
         for t in terms:
-            ce = sum(c.get(v, 0) + k * h.get(v, 0) for v in variants[t])
-            cs = sum(c.get(v, 0) + k * h.get(v, 0) for v in syn_variants[t])
+            ce = sum(c.get(v, 0) + k * h.get(v, 0) for v in variants[t] & seen)
+            cs = sum(c.get(v, 0) + k * h.get(v, 0) for v in syn_variants[t] & seen)
             exact_tf[t] = ce
             syn_tf[t] = cs
         return exact_tf, syn_tf
@@ -4384,7 +4456,10 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
                 if fts_nums and fb_cands:
                     # A fallback file whose current sha still equals its reviewed sha and the index's stored sha uses the
                     # stored word item and TOC page (no open, no rebuild). A changed or unindexed file is re-read as before.
-                    stored = {p: (it, tr) for _p, p, _e, it, tr in idx_read.fts_rows(fb_paths)}
+                    # sha first (stat memo, no read): only a file still at its reviewed bytes can use its stored rows, so
+                    # the rows (JSON parsed) of an edited file are never fetched.
+                    same = {p for _ptr, p, e in fb_cands if sha_of(p, reads) == e.get("sha256")}
+                    stored = {p: (it, tr) for _p, p, _e, it, tr in idx_read.fts_rows(same)} if same else {}
                     for _ptr, p, e in fb_cands:
                         it, tr = stored.get(p, (None, None))
                         if not (it or tr):
@@ -4412,6 +4487,7 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     toc_error = ""  # set when the zoom crashed (after its retry): a not-found is then uncertain
     found = word_search(with_people(question, who), search_pointers, skip=out_of_scope,
                         reads=reads, index_path=None if fts_nums else sdir / WORD_INDEX_FILE,
+                        item_cache=sdir / word_item_cache_file() if fts_nums else None,
                         **({"candidates": (icands or []) + held_ix, "read_paths": (fb_paths - vouched) | held_paths}
                            if idx_read else {}),
                         **({"items": fitems, "fts": fts_nums} if fts_nums else {}),
