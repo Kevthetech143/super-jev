@@ -1964,8 +1964,8 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=10); ap.add_argument("--line", type=float, default=JUDGE_PROFILE.confidence_line)
     ap.add_argument("--writer", choices=WRITERS, default=None,
                     help="builtin: no model call and no judge call (no TypeSafe key is used to connect, unless --findability adds its searches); "
-                         "descriptions are quoted from each file's headings and checked locally. auto (default): --writer-command if given, else the claude CLI if it is "
-                         "installed, else builtin. The writer flags are recorded and replayed by --refresh as one "
+                         "descriptions are quoted from each file's headings and checked locally. auto (default): --writer-command if given, else builtin when any principal has harness_only: true (or SUPERJEV_HARNESS_ONLY=1) or no claude CLI is "
+                         "installed, else claude. The writer flags are recorded and replayed by --refresh as one "
                          "choice (give any one and the recorded writer is replaced whole); --writer auto switches back to auto")
     ap.add_argument("--writer-model", default=None,
                     help="model passed to the default Claude writer (default haiku); recorded and replayed with --writer")
@@ -2026,6 +2026,17 @@ def main() -> int:
             lock.close()
 
 
+def harness_only_principals(principals: list[str]) -> bool:
+    """True when SUPERJEV_HARNESS_ONLY=1 or any served principal's settings.json sets harness_only: true.
+    Mirrors ask.py's per-principal no-judge switch so auto connects and refreshes make no paid judge call."""
+    if os.environ.get("SUPERJEV_HARNESS_ONLY") == "1":
+        return True
+    import context_setting
+    from dispatch import state_root
+    root = state_root()
+    return any(context_setting.harness_only(root / p) for p in principals)
+
+
 def run(a) -> int:
     """One connect (or --list) as text mode prints it; --json reads the same rows."""
     if a.json and a.list:
@@ -2082,10 +2093,14 @@ def run(a) -> int:
     if writer_command_str and not writer_command:
         return refuse("usage", "--writer-command must name a command")
 
-    use_builtin = a.writer == "builtin" or (a.writer == "auto" and not writer_command
-                                              and not shutil.which("claude"))
+    harness_only = harness_only_principals(a.principals)
+    use_builtin = a.writer == "builtin" or (
+        a.writer == "auto" and not writer_command and (harness_only or not shutil.which("claude"))
+    )
     if use_builtin:
-        why = "" if a.writer == "builtin" else " (no claude CLI found)"
+        why = ("" if a.writer == "builtin"
+               else " (harness-only)" if harness_only
+               else " (no claude CLI found)")
         print(f"writer: builtin{why} -- descriptions quoted from each file's headings, no model call")
     else:
         banner_cmd = " ".join(writer_command) if writer_command else f"claude -p --model {a.writer_model}"
@@ -2245,11 +2260,15 @@ def run(a) -> int:
                           count=len(todo), max=a.max_files)
 
     # Finished batches are saved as they go, so a retry after a failed run resumes from them.
+    # Built-in runs never resume prior model drafts: a model-written description would mismatch
+    # builtin_writer's quote check below and trigger a paid judge call.
     drafts_path = CACHE_DIR / f"{a.pointer}-drafts.json"
-    try:
-        saved = json.loads(drafts_path.read_text())
-    except (OSError, ValueError):
-        saved = {}
+    saved = {}
+    if not use_builtin:
+        try:
+            saved = json.loads(drafts_path.read_text())
+        except (OSError, ValueError):
+            saved = {}
     drafts = {}
     for p in todo:
         e = saved.get(str(p)) if isinstance(saved, dict) else None
@@ -2297,11 +2316,12 @@ def run(a) -> int:
                       "--writer builtin (no model call).")
             return 1
         drafts.update(got)
-        for p in batch:
-            if (got.get(str(p)) or {}).get("description"):
-                saved[str(p)] = {"sha256": sha(p), "draft": got[str(p)]}
-        drafts_path.write_text(json.dumps(saved, indent=1))
-        _record_written(drafts_path)
+        if not use_builtin:
+            for p in batch:
+                if (got.get(str(p)) or {}).get("description"):
+                    saved[str(p)] = {"sha256": sha(p), "draft": got[str(p)]}
+            drafts_path.write_text(json.dumps(saved, indent=1))
+            _record_written(drafts_path)
         print(f"writer batch {i // a.batch + 1}: {len(got)}/{len(batch)} drafted")
 
     def fmt_conf(verdict: dict) -> str:
@@ -2477,6 +2497,8 @@ def run(a) -> int:
     all_connected = True
     connected_n = failed_n = 0
     hits, total, misses, search_failed = 0, 0, [], ""
+    if harness_only and not a.no_findability:
+        search_failed = "harness-only mode (no judge call)"
     gens_before = pointer_generations(a.principals)  # one registry read each side of a run
     for idx, part_files in enumerate(parts):
         pname = a.pointer if idx == 0 else f"{a.pointer}-{idx + 1}"

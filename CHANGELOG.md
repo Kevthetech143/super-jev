@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Harness-only connects and refreshes use the free built-in writer automatically (no paid judge call).** When `SUPERJEV_HARNESS_ONLY=1` or any served principal's `settings.json` sets `"harness_only": true`, `prepare_bulk.py` (and therefore `refresh_changed.py` and `auto_heal.py`) in default `auto` writer mode now selects the local `builtin` writer without overwriting the pointer's recorded writer, and skips `--findability` judge searches. Also fixed a bug where a `--writer builtin` (or harness-only) run resumed stale model drafts from `<pointer>-drafts.json`, which mismatched the quote check and fell through to the paid judge gate. Tests: `skills/super-jev/tests/test_prepare_harness_only.py`.
+
 ## 1.0.151 — 2026-12-02
 
 - **Lexical file retrieval ranking fixes.** Fused compound bigrams (e.g. `webpages`, `superjev`) now bridge as exact variants of their constituent parent query terms across the FTS, local-edited, and plain vocabulary search paths instead of inflating the IDF coverage denominator. `soft_coverage_factor` now ramps partial matches over `[0.15, 0.50)` and plateaus at `1.0` for coverage `>= 0.50` so focused documents are not penalized relative to longer verbose documents. Tests: `skills/super-jev/tests/test_hybrid_retrieval.py` (PR 428).
@@ -206,6 +208,8 @@
 - `skills/super-jev/scripts/scale_harness.py` builds a synthetic corpus of any size with a stub judge, to measure how an ask's local time grows with the number of files. It also runs on Python 3.10.
 
 ## Unreleased
+
+- **Harness-only connects and refreshes use the free built-in writer automatically (no paid judge call).** When `SUPERJEV_HARNESS_ONLY=1` or any served principal's `settings.json` sets `"harness_only": true`, `prepare_bulk.py` (and therefore `refresh_changed.py` and `auto_heal.py`) in default `auto` writer mode now selects the local `builtin` writer without overwriting the pointer's recorded writer, and skips `--findability` judge searches. Also fixed a bug where a `--writer builtin` (or harness-only) run resumed stale model drafts from `<pointer>-drafts.json`, which mismatched the quote check and fell through to the paid judge gate. Tests: `skills/super-jev/tests/test_prepare_harness_only.py`.
 
 - Index read path (`SUPERJEV_INDEX=1`) no longer loses an answer: it answers only for a pointer it holds completely and currently (same generation as the registry, files held, not stale); every other pointer is served by today's path in the same ask, named in the trace as `index.fallback.pointers`. A walk of a folder by one pointer no longer takes file rows away from another pointer that reviewed them, and an ask that meets the updater's lock on the index reads today's path instead of failing.
 
