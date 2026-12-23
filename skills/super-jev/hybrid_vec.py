@@ -19,6 +19,7 @@ Fail-open contract:
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -161,13 +162,17 @@ def build_meta_terms_text(
     meta_text = " | ".join(p for p in meta_pieces if p)[:1200]
 
     if whole:
+        # The 45 best of the words that pass the filter, by (count high, word): the same list a full sort then filter
+        # gives (the key is unique per word), without sorting the whole word list of every file.
         top_terms = [
-            w for w, _c in sorted(whole.items(), key=lambda kv: (-kv[1], kv[0]))
-            if len(w) > 2
-            and not w.isdigit()
-            and w not in CONVERSATIONAL_STOPWORDS
-            and not (len(w) >= 10 and all(ch in _HEX_CHARS for ch in w))
-        ][:45]
+            w for w, _c in heapq.nsmallest(45, (
+                kv for kv in whole.items()
+                if len(kv[0]) > 2
+                and not kv[0].isdigit()
+                and kv[0] not in CONVERSATIONAL_STOPWORDS
+                and not (len(kv[0]) >= 10 and all(ch in _HEX_CHARS for ch in kv[0]))
+            ), key=lambda kv: (-kv[1], kv[0]))
+        ]
         if top_terms:
             return (meta_text + " | " + " ".join(top_terms))[:1600]
     return meta_text

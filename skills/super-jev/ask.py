@@ -2400,7 +2400,7 @@ def candidate_files(pointers: list, exclude=(), done=()):
         names = connector_names(ptr)
         for path, entry in load_cache_files(ptr).items():
             if (path in done or path in exclude or not isinstance(entry, dict) or not entry.get("pass")
-                    or prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(Path(path).name, names))):
+                    or prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(prepare_bulk.file_name(path), names))):
                 continue
             yield ptr, path, entry
 
@@ -2723,7 +2723,7 @@ def index_candidates(idx, pointers, exclude=()):
     """candidate_files() from the index rows: same filters, no prepare-cache parse, no file opened."""
     names = {p: connector_names(p) for p in pointers}
     return [(ptr, path, entry) for ptr, path, entry in idx.candidates(pointers)
-            if path not in exclude and not prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(Path(path).name, names[ptr]))]
+            if path not in exclude and not prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(prepare_bulk.file_name(path), names[ptr]))]
 
 def index_failed(idx, error):
     """The index could not be read mid-ask (locked by the updater, damaged): close it and let today's path answer, the
@@ -2922,7 +2922,7 @@ def fts_pick(idx, question: str, pointers: list, who, out_of_scope_fn):
     names = {p: connector_names(p) for p in pointers}
     cands, items, trows = [], {}, {}
     for ptr, path, entry, item, trow in rows:
-        if out_of_scope_fn(path) or prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(Path(path).name, names[ptr])):
+        if out_of_scope_fn(path) or prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(prepare_bulk.file_name(path), names[ptr])):
             continue
         cands.append((ptr, path, entry))
         if item:
@@ -3449,7 +3449,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                 skip=skip_set | set(extra),
                 out_of_scope_fn=vec_out_of_scope,
                 test_material_fn=lambda path, ptr: prepare_bulk.is_test_material(
-                    path, prepare_bulk.named_exactly(Path(path).name, names_map.get(ptr, set()))),
+                    path, prepare_bulk.named_exactly(prepare_bulk.file_name(path), names_map.get(ptr, set()))),
                 extra_docs=extra_vec_docs,
                 cache_path=vec_cache_path,
                 top_k=hybrid_vec.VEC_TOP_K,
@@ -3915,6 +3915,14 @@ def named_people(question: str, folks: dict) -> set:
 
 def person_of(path: str, homes: dict):
     """The name of the person folder holding `path`, or None."""
+    if path.startswith("/") and path != "/" and "//" not in path and "/./" not in path and "/../" not in path \
+            and not path.endswith(("/", "/.", "/..")):
+        d = path  # an already-normal absolute path: its parents are its dirnames (what Path.parents yields, without the objects)
+        while d != "/":
+            d = os.path.dirname(d) or "/"
+            if d in homes:
+                return homes[d][0]
+        return None
     for d in Path(path).parents:
         if str(d) in homes:
             return homes[str(d)][0]
@@ -4459,7 +4467,7 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
                     # sha first (stat memo, no read): only a file still at its reviewed bytes can use its stored rows, so
                     # the rows (JSON parsed) of an edited file are never fetched.
                     same = {p for _ptr, p, e in fb_cands if sha_of(p, reads) == e.get("sha256")}
-                    stored = {p: (it, tr) for _p, p, _e, it, tr in idx_read.fts_rows(same)} if same else {}
+                    stored = {p: (it, tr) for _p, p, _e, it, tr in idx_read.fts_rows(same, entry=False)} if same else {}
                     for _ptr, p, e in fb_cands:
                         it, tr = stored.get(p, (None, None))
                         if not (it or tr):

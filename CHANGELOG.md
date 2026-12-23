@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Ask hot path: same answers, a little less work.** The top-terms pick of a note's search text no longer sorts the whole word list, the person-folder and test-folder checks no longer build a path object per file, and the fallback's stored-row read skips a row it never uses. Output, files and exit codes are unchanged (equivalence tests in `test_hotpath_equivalence.py`).
+
 ## 1.0.152 — 2026-12-03
 
 - **Ask speed: persist FTS-path word items and edited-file secret verdicts.** Unvouched files on the FTS ask path now persist in a bounded cache keyed by path+sha (named by secret-scan code hash) instead of rebuilding `_index_item` and `has_secret` on every ask, edited-file secret verdicts are cached by content, and `fts_rows` skips edited files (PR 430).

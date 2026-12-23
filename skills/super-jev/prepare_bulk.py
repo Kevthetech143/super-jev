@@ -405,10 +405,26 @@ def is_test_material(path: str, named: bool = False) -> bool:
     """A file its connector named exactly (named=True) is judged by its folder only: naming a
     run log such as superjev-test-timeline.md connects it on purpose, while a named file inside
     a test/scratch or fixture folder stays out."""
-    p = Path(path).as_posix()
+    p = _posix(path)
     if named:
         p = p.rpartition("/")[0] + "/"
     return bool(TEST_MATERIAL_RE.search(p) or FIXTURE_RE.search(p))
+
+
+def _is_normal_abs(path: str) -> bool:
+    """An absolute posix path Path() would hand back unchanged (no doubled, dot or trailing slash)."""
+    return (path.startswith("/") and path != "/" and not path.startswith("//") and "//" not in path
+            and "/./" not in path and not path.endswith(("/", "/.")))
+
+
+def file_name(path: str) -> str:
+    """Path(path).name. An already-normal absolute path's name is what follows its last slash."""
+    return path.rpartition("/")[2] if _is_normal_abs(path) else Path(path).name
+
+
+def _posix(path: str) -> str:
+    """Path(path).as_posix(). An already-normal absolute path is its own posix form: no Path object is built for it."""
+    return path if _is_normal_abs(path) else Path(path).as_posix()
 
 
 def named_exactly(filename: str, names) -> bool:

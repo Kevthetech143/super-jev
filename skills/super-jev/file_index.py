@@ -796,8 +796,10 @@ class FileIndex:
         unlisted = json.loads(r[0]) if r else {}
         return out + [f for ptr in pointers for f in unlisted.get(ptr, [])]
 
-    def fts_rows(self, paths) -> list:
-        """[(pointer, path, entry, item, tocrow)] for these indexed paths: entry shaped like candidates()'s."""
+    def fts_rows(self, paths, entry: bool = True) -> list:
+        """[(pointer, path, entry, item, tocrow)] for these indexed paths: entry shaped like candidates()'s.
+        entry=False for a caller that reads only the item and the TOC page: the entry's stored row is then not parsed
+        (the entry is just {"pass": True, "sha256": reviewed sha})."""
         out = []
         paths = list(paths)
         for i in range(0, len(paths), 500):
@@ -807,7 +809,7 @@ class FileIndex:
                     f"SELECT f.pointer,f.path,f.reviewed_sha,t.json,w.json,c.json FROM files f LEFT JOIN toc t ON t.path=f.path "
                     f"LEFT JOIN witems w ON w.path=f.path AND w.sha=f.sha256 LEFT JOIN tocpage c ON c.path=f.path AND c.sha=f.sha256 "
                     f"WHERE f.path IN ({q})", chunk):
-                out.append((ptr, path, {**(json.loads(tj) if tj else {}), "pass": True, "sha256": sha},
+                out.append((ptr, path, {**(json.loads(tj) if tj and entry else {}), "pass": True, "sha256": sha},
                             json.loads(ij) if ij else None, json.loads(pj) if pj else None))
         return out
 
