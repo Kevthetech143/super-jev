@@ -152,6 +152,26 @@ def _state_dir(principal: str) -> Path:
     return state_root() / principal
 
 
+try:  # the warm helper's memo (switched on only inside its ask child); without it every row is parsed, as before
+    import warm as _warm
+    _ROW_MEMO = _warm.memo("index-rows")
+except Exception:  # noqa: BLE001
+    _ROW_MEMO = None
+
+
+def _loads(kind: str, path: str, text: str):
+    """json.loads(text) for one stored row. In a warm helper the parsed row is kept, keyed by the row's own text
+    (length and hash) and path, so an edited row is a different key and is parsed afresh. Only the small row kinds
+    are kept (the word items are the big ones: held in memory they would pass the helper's size limit)."""
+    if _ROW_MEMO is None or not _warm.ACTIVE:
+        return json.loads(text)
+    key = (kind, path, len(text), hash(text))
+    got = _ROW_MEMO.get(key)
+    if got is None:
+        got = _ROW_MEMO.put(key, json.loads(text))
+    return got
+
+
 class FileIndex:
     def __init__(self, principal: str, db_path=None):
         self.principal = principal
@@ -807,8 +827,8 @@ class FileIndex:
                     f"SELECT f.pointer,f.path,f.reviewed_sha,t.json,w.json,c.json FROM files f LEFT JOIN toc t ON t.path=f.path "
                     f"LEFT JOIN witems w ON w.path=f.path AND w.sha=f.sha256 LEFT JOIN tocpage c ON c.path=f.path AND c.sha=f.sha256 "
                     f"WHERE f.path IN ({q})", chunk):
-                out.append((ptr, path, {**(json.loads(tj) if tj else {}), "pass": True, "sha256": sha},
-                            json.loads(ij) if ij else None, json.loads(pj) if pj else None))
+                out.append((ptr, path, {**(_loads("t", path, tj) if tj else {}), "pass": True, "sha256": sha},
+                            json.loads(ij) if ij else None, _loads("c", path, pj) if pj else None))
         return out
 
     def held_candidates(self, pointers) -> list:

@@ -21,6 +21,7 @@ def _scrub_callers_settings():
 
 
 _scrub_callers_settings()
+os.environ["SUPERJEV_WARM"] = "0"  # no test starts or uses a warm helper unless it asks for one (tests/test_warm.py)
 
 # Heal state and prepare locks resolve to <state root> at import, and the scrub above leaves that the
 # real ~/.local/state/super-jev. A test must never write there: the fixture below points every loaded

@@ -401,10 +401,27 @@ FIXTURE_RE = re.compile(r"(^|/)(__fixtures__|__mocks__|test[-_]?data|sample[-_]d
                         rf"|{TEST_CONTEXT}(fixtures?/|evidence/(.+/)?sources/)", re.I)
 
 
+try:
+    import warm as _warm
+    _TM_MEMO = _warm.memo("test-material")
+except Exception:  # noqa: BLE001 -- no helper module: every call computes, as before
+    _warm = None
+
+
 def is_test_material(path: str, named: bool = False) -> bool:
     """A file its connector named exactly (named=True) is judged by its folder only: naming a
     run log such as superjev-test-timeline.md connects it on purpose, while a named file inside
     a test/scratch or fixture folder stays out."""
+    if _warm is not None and _warm.ACTIVE:  # a warm helper keeps the verdict per (path, named): a pure function of both
+        key = (path, named)
+        got = _TM_MEMO.get(key)
+        if got is None:
+            got = _TM_MEMO.put(key, _is_test_material(path, named))
+        return got
+    return _is_test_material(path, named)
+
+
+def _is_test_material(path: str, named: bool) -> bool:
     p = Path(path).as_posix()
     if named:
         p = p.rpartition("/")[0] + "/"

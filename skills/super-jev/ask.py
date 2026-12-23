@@ -242,6 +242,7 @@ import context_setting  # noqa: E402
 import refresh_changed  # noqa: E402
 import lexical_wide  # noqa: E402
 import hybrid_vec  # noqa: E402
+import warm  # noqa: E402  (the warm helper's memos; inert unless a helper runs this ask)
 
 SKILL = Path(__file__).resolve().parent / "dispatch.py"
 DEFAULT_KIND = "record"
@@ -3195,6 +3196,19 @@ def is_run_folder(folder: str) -> bool:
     except OSError:
         return False
 
+_META_MEMO = warm.memo("meta-terms")
+
+def _meta_terms(p: str, d: tuple) -> str:
+    """hybrid_vec.build_meta_terms_text for one word_search doc. A pure function of the path, the file's word counts
+    (fixed by its sha) and its heading and description; the warm helper keeps it under exactly those."""
+    if not warm.ACTIVE:
+        return hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1])
+    key = (p, d[8], d[6], d[7], len(d[1]), sum(d[1].values()))
+    got = _META_MEMO.get(key)
+    if got is None:
+        got = _META_MEMO.put(key, hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1]))
+    return got
+
 def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), extra=(),
                 reads=None, index_path=None, candidates=None, items=None, fts=None, read_paths=(), held=None,
                 item_cache=None, *, vec_db=None, vec_pointers=None, vec_who=(), vec_cache_path=None, vec_out_of_scope=None, vec_encoder=None) -> list:
@@ -3440,7 +3454,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             for p in local_set:
                 if p in docs and p not in skip_set:
                     d = docs[p]
-                    mt = hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1])
+                    mt = _meta_terms(p, d)
                     extra_vec_docs[p] = (d[0], hybrid_vec.doc_signature(d[8], mt), mt)
             v_scope_ptrs = list(pointers) if vec_pointers is None else list(vec_pointers)
             names_map = {p: connector_names(p) for p in set(pointers) | set(v_scope_ptrs)}
@@ -3517,7 +3531,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             for p, d in docs.items():
                 if p in skip_set:
                     continue
-                mt = hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1])
+                mt = _meta_terms(p, d)
                 mem_docs[p] = (hybrid_vec.doc_signature(d[8], mt), mt)
             vec_paths, vtrace = hybrid_vec.search_vector_docs(
                 question, mem_docs,
@@ -3915,6 +3929,14 @@ def named_people(question: str, folks: dict) -> set:
 
 def person_of(path: str, homes: dict):
     """The name of the person folder holding `path`, or None."""
+    if path.startswith("/") and path != "/" and "//" not in path and "/./" not in path and "/../" not in path \
+            and not path.endswith(("/", "/.", "/..")):
+        d = path  # an already-normal absolute path: its parents are its dirnames (what Path.parents yields, without the objects)
+        while d != "/":
+            d = os.path.dirname(d) or "/"
+            if d in homes:
+                return homes[d][0]
+        return None
     for d in Path(path).parents:
         if str(d) in homes:
             return homes[str(d)][0]
@@ -6097,6 +6119,13 @@ def need(what: str) -> int:
 
 
 def main() -> int:
+    try:
+        import warm  # a plain question may be answered by the already-loaded helper; None = run it here, as always
+        warm_rc = warm.try_warm(sys.argv[1:])
+        if warm_rc is not None:
+            return warm_rc
+    except Exception:  # noqa: BLE001 -- the helper is only a shortcut
+        pass
     try:
         return _main()
     except SecretHeld as e:
