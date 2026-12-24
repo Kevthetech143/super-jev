@@ -339,13 +339,14 @@ class Service:
         require_text('pointer', name)
         require_text('principal', principal)
         with self.connect() as c:
-            row = c.execute('SELECT body FROM pointers WHERE name=?', (name, )).fetchone()
+            row = c.execute("SELECT json_extract(body,'$.dataset'), json_extract(body,'$.principals') "
+                            'FROM pointers WHERE name=?', (name, )).fetchone()  # (the body's snapshot is large)
         if not row:
             return {'status': 'unknown-pointer'}
-        pointer = json.loads(row[0])
+        pointer = {'dataset': row[0], 'principals': json.loads(row[1])}
         if principal not in pointer['principals']:
             return {'status': 'access-denied'}
-        entry = copy.deepcopy(load_registry(self.registry)['datasets'].get(pointer['dataset']) or {})
+        entry = load_registry(self.registry)['datasets'].get(pointer['dataset']) or {}  # shared: read-only here
         recipe = entry.get('recipe')
         if not recipe and entry.get('pathConnection'):
             try:
@@ -366,7 +367,7 @@ class Service:
                                   for s in manifest['sources'] if s.get('originalPath')]}
         if not recipe or not recipe.get('sources'):
             return {'status': 'no-recipe'}
-        return {'status': 'ok', 'recipe': recipe}
+        return {'status': 'ok', 'recipe': copy.deepcopy(recipe)}
 
     def register(self, name: str, dataset: str, principals: list[str]) -> None:
         """Register a pointer and clear its saved answers and pending tickets. A re-register that changes
@@ -1204,14 +1205,16 @@ class Service:
     def _visible_pointers(self, principal: str) -> list[str]:
         """Names of registered pointers this principal is included in, name-sorted."""
         with self.connect() as c:
-            rows = c.execute('SELECT name, body FROM pointers ORDER BY name').fetchall()
-        return [name for name, body in rows
-                if principal in json.loads(body).get('principals', [])]
+            return [r[0] for r in c.execute(
+                "SELECT name FROM pointers WHERE EXISTS (SELECT 1 FROM json_each(body,'$.principals') WHERE value=?) "
+                'ORDER BY name', (principal,))]
 
     def cached(
         self, principal: str, question: str, pointer: str | None = None, context: str = '',
+        also_question: str | None = None,
     ) -> dict[str, Any]:
-        """Check for an already-approved answer, making zero provider calls.
+        """Check for an already-approved answer, making zero provider calls. `also_question`: a second
+        wording of the same question, looked up when the first has none.
 
         With no pointer, checks every pointer this principal can see. Returns the
         same shape as a search() verified-cache-hit when an approved answer exists
@@ -1224,29 +1227,29 @@ class Service:
         require_text('principal', principal)
         require_text('question', question)
         require_text('context', context, allow_empty=True)
+        if also_question is not None:
+            require_text('alsoQuestion', also_question)
         policy = normalize_freshness(None)
         now = time.time()
         names = [pointer] if pointer else self._visible_pointers(principal)
         checked = []
-        with self.connect() as c:
-            with_rows = {r[0] for r in c.execute('SELECT DISTINCT pointer FROM cache')}
+        for asked in [question, *([also_question] if also_question else [])]:
+            checked = []
+            with self.connect() as c:
+                with_rows = {r[0] for r in c.execute('SELECT DISTINCT pointer FROM cache')}
+                for name in names:
+                    if name in with_rows and not self._has_key_row(c, name, principal, asked, context, policy):
+                        with_rows.discard(name)
             for name in names:
-                if name in with_rows and not self._has_key_row(c, name, principal, question, context, policy):
-                    with_rows.discard(name)
-        for name in names:
-            if name not in with_rows:
                 # No cache row for THIS question on this pointer: a hit is impossible, so skip
                 # the snapshot/re-hash in self.pointer().
+                if name in with_rows:
+                    bound, error = self.pointer(name, principal)
+                    if not error:
+                        hit, error = self._cache_lookup(bound, name, principal, asked, context, policy, now, False)
+                        if hit:
+                            return hit
                 checked.append(name)
-                continue
-            bound, error = self.pointer(name, principal)
-            if error:
-                checked.append(name)
-                continue
-            hit, error = self._cache_lookup(bound, name, principal, question, context, policy, now, False)
-            if hit:
-                return hit
-            checked.append(name)
         return {'status': 'cache-miss', 'checked': checked}
 
     def _has_key_row(self, c, name, principal, question, context, policy) -> bool:

@@ -214,6 +214,11 @@ def load_config(path):
     return config
 
 
+# The judge door is shut here, not only inside the navigation command: a configured command can be an older script that
+# does not know the setting and would call the paid judge.
+HARNESS_ONLY = {'status': 'error', 'reason': 'harness-only: no judge call made'}
+
+
 def run(request, config):
     """Execute one explicit action; no implicit fallback or approval."""
     if payload_has_secret(request):
@@ -240,6 +245,8 @@ def run(request, config):
         raise ValueError('Navigation mode is invalid.')
 
     def navigate_provider(question, catalog, limits):
+        if os.environ.get('SUPERJEV_HARNESS_ONLY') == '1':
+            return HARNESS_ONLY
         payload = {'question': question, 'catalog': catalog, **({'mode': mode} if mode is not None else {})}
         if limits is not None:
             payload['limits'] = limits
@@ -258,6 +265,8 @@ def run(request, config):
             return {'status': 'error', 'reason': 'Navigation failed or returned invalid JSON.'}
 
     def navigate_many_provider(question, catalogs, limits):
+        if os.environ.get('SUPERJEV_HARNESS_ONLY') == '1':
+            return [HARNESS_ONLY] * len(catalogs)
         batch = [{'question': question, 'catalog': catalog, **({'mode': mode} if mode is not None else {}), **({'limits': limits} if limits is not None else {})}
                  for catalog in catalogs]
         try:
@@ -341,7 +350,7 @@ def run(request, config):
                                      request.get('lastGood', False))
     if action == 'cached':
         return service.cached(request['principal'], request['question'],
-                              request.get('pointer'), request.get('context', ''))
+                              request.get('pointer'), request.get('context', ''), request.get('alsoQuestion'))
     if action == 'forget':
         return service.forget(request['principal'], request['question'], request.get('context', ''))
     if action == 'register':

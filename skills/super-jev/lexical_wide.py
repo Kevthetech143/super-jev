@@ -171,6 +171,19 @@ def wide_query_words(raw_words: list[str], extra_stop: frozenset[str] = frozense
     return terms
 
 
+def close_need(t: str) -> tuple[list[str], dict[int, int]]:
+    """(the bigrams of `t`, {length: how many of them a word of that length must share}) for a difflib ratio of 0.8 with `t`
+    to be possible: a safe cut, so the slow ratio runs on tens of words, not thousands. With n and m letters and M matched,
+    2M/(n+m) >= 0.8. A letter of `t` left unmatched breaks at most two of its bigrams, an extra letter in the other word
+    at most one."""
+    n, grams, need = len(t), sorted({t[i:i + 2] for i in range(len(t) - 1)}), {}
+    for m in range((4 * n + 5) // 6, (6 * n) // 4 + 1):
+        matched = -(-2 * (n + m) // 5)  # the fewest letters that must match
+        if matched <= min(n, m):
+            need[m] = max(1, len(grams) - 2 * (n - matched) - (m - matched))
+    return grams, need
+
+
 def wide_term_variants(
     terms: list[str],
     vocab,
@@ -212,15 +225,8 @@ def wide_term_variants(
         else:
             v.update(w for w in vlist if w.startswith(t) and len(w) - lt <= 2)
         if lt > 3:
-            # Exact length window for SequenceMatcher ratio >= 0.80: 2*min/(la+lb) >= 0.80
-            lo = (4 * lt + 5) // 6
-            hi = (6 * lt) // 4
-            grams = {t[i:i + 2] for i in range(lt - 1)}
-            has_gram = re.compile("|".join(re.escape(g) for g in grams)).search  # any(g in w ...), one C-level scan
-            near_pool = [
-                w for ln in range(lo, hi + 1) for w in by_len.get(ln, ())
-                if has_gram(w)
-            ]
+            grams, need = close_need(t)
+            near_pool = [w for ln, k in need.items() for w in by_len.get(ln, ()) if sum(g in w for g in grams) >= k]
             if near_pool:
                 v.update(difflib.get_close_matches(t, near_pool, n=3, cutoff=0.80))
         one = singular_of(t)

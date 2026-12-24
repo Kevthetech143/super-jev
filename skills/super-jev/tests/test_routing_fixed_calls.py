@@ -52,7 +52,7 @@ class Rig:
         monkeypatch.setattr(ask, "run_gate", lambda claim, path, passage=None: ("CLEAN", 0.93))
         monkeypatch.setattr(toc_search, "score_items", self.score)
         monkeypatch.setattr(ask, "spawn_index_updater", lambda principal: None)
-        monkeypatch.setattr(ask, "engine_visible", lambda principal: {r["pointer"] for r in self.panel})
+        monkeypatch.setattr(ask, "engine_visible", lambda principal: {r["pointer"]: r.get("generation") for r in self.panel})
 
     def note(self, folder, name, text):
         f = self.root / folder / name

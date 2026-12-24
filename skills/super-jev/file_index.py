@@ -102,6 +102,27 @@ class StatSha:
         hit = hit or None
         return k, (hit[1] if hit and hit[0] == k else None)
 
+    def current(self, paths) -> dict:
+        """{path: sha} for the given files whose stat still matches the memo: get() for many, its rows read in one pass."""
+        paths, rows, out = list(paths), {}, {}
+        try:
+            db = sqlite3.connect(str(self.path), timeout=5) if self.path.is_file() else None
+            for i in range(0, len(paths) if db else 0, 500):  # by key: the memo holds a row per file ever seen
+                chunk = paths[i:i + 500]
+                rows.update((r[0], (r[1:5], r[5])) for r in db.execute(
+                    f"SELECT path,size,mtime_ns,ctime_ns,ino,sha256 FROM statsha WHERE path IN ({','.join('?' * len(chunk))})", chunk))
+        except sqlite3.Error:
+            return {}
+        db and db.close()
+        for p in paths:
+            hit = rows.get(p)
+            try:
+                if hit and hit[0] == self.key(p):
+                    out[p] = hit[1]
+            except OSError:
+                pass  # gone: the caller's own read says so
+        return out
+
     def put(self, path, k, sha):
         if time.time_ns() - max(k[1], k[2]) < self.RACY_NS:
             return
@@ -155,6 +176,8 @@ def _state_dir(principal: str) -> Path:
 class FileIndex:
     def __init__(self, principal: str, db_path=None):
         self.principal = principal
+        self._shas = None  # file_shas()'s rows
+        self._left_out = False  # leave_out() was called on this connection
         self._walked = None  # set by begin_round(): root -> files found, so sets sharing a root walk it once per round
         self._raw, self._round_roots, self._raw_dups = None, [], {}
         self.path = Path(db_path) if db_path else _state_dir(principal) / "index.sqlite"
@@ -312,7 +335,7 @@ class FileIndex:
         for t in ("files", "toc", "seen"):
             self.db.execute(f"DELETE FROM {t} WHERE path=?", (path,))
 
-    def update(self, pointer: str, entries: dict = None, roots=None, excludes=None, walk: bool = True, allow_targets=None) -> dict:
+    def update(self, pointer: str, entries: dict = None, roots=None, excludes=None, walk: bool = True, allow_targets=None, memo=None) -> dict:
         """Stat-diff a pointer's files; read and sha ONLY files whose stat changed (or never seen).
         `entries` is the reviewed prepare-cache of the pointer (path -> record); default: load it from the
         prepare-cache. `roots` are the connected folders, walked by stat only to find new files (never into `excludes`, the pointer's recorded --exclude list); `walk=False` skips that walk (the cache's own files and the known rows are still checked).
@@ -395,6 +418,8 @@ class FileIndex:
                 raw = f.read()
             out["hashed"] += 1
             sha = hashlib.sha256(raw).hexdigest()
+            if memo:  # the ask checks every indexed file against this memo: it need not hash the file again
+                memo.put(p, (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino), sha)
             was_known = p in known
             self._drop(p)
             reason = None
@@ -550,6 +575,19 @@ class FileIndex:
                 out.append((ptr, path, {"pass": True, "sha256": sha}))
         return out
 
+    def file_shas(self) -> list:
+        """[(pointer, path, sha, usable)] of every indexed file, read once per connection; usable: the word table holds the
+        file at that sha."""
+        if self._shas is None:
+            self._shas = self.db.execute("SELECT f.pointer,f.path,f.sha256,m.sha IS f.sha256 FROM files f "
+                                         "LEFT JOIN fts_map m ON m.path=f.path").fetchall()
+        return self._shas
+
+    def entries_of(self, paths) -> dict:
+        """{path: entry} for these indexed files, shaped like candidates()'s."""
+        return {p: {**(json.loads(tj) if tj else {}), "pass": True, "sha256": sha} for path in paths for p, sha, tj in self.db.execute(
+            "SELECT f.path,f.reviewed_sha,t.json FROM files f LEFT JOIN toc t ON t.path=f.path WHERE f.path=?", (path,))}
+
     # ---- S3b: FTS5 passages (updater writes; the ask only reads) ----
 
     def fts_have(self) -> dict:
@@ -629,11 +667,7 @@ class FileIndex:
         for t in terms:
             near = set()
             if len(t) > 3:
-                grams = list({t[i:i + 2] for i in range(len(t) - 1)})
-                # (no DISTINCT: it lets the planner scan the word index in place of the (bg, word) key)
-                pool = sorted({r[0] for r in self.db.execute(
-                    f"SELECT word FROM vbigram WHERE bg IN ({','.join('?' * len(grams))})", grams)})
-                near = set(difflib.get_close_matches(t, pool, n=3, cutoff=0.8))
+                near = set(difflib.get_close_matches(t, self._close_pool(t), n=3, cutoff=0.8))
             stem = t[:5] if len(t) > 5 else t
             lim = 99 if len(t) > 5 else 2
             out[t] = near | {w for (w,) in self.db.execute("SELECT word FROM fvocab WHERE word>=? AND word<?", (stem, stem + "\U0010ffff"))
@@ -656,6 +690,18 @@ class FileIndex:
                 f"SELECT word FROM fvocab WHERE word IN ({','.join('?' * len(chunk))})", chunk))
         return found
 
+    def _close_pool(self, t: str) -> list:
+        """The stored words that can reach a difflib ratio of 0.8 with `t` (lexical_wide.close_need), sorted."""
+        from lexical_wide import close_need
+        grams, need = close_need(t)
+        if not need:
+            return []
+        # a word sharing k of the bigrams holds one of any (all - k + 1) of them: the rarest ones are enough to find it
+        rare = sorted(grams, key=lambda g: self.db.execute("SELECT COUNT(*) FROM vbigram WHERE bg=?", (g,)).fetchone()[0])
+        rare = rare[:len(grams) - min(need.values()) + 1]
+        found = {w for (w,) in self.db.execute(f"SELECT word FROM vbigram WHERE bg IN ({','.join('?' * len(rare))})", rare)}
+        return sorted(w for w in found if len(w) in need and sum(g in w for g in grams) >= need[len(w)])
+
     def fts_wide_variants(self, terms, synonyms, stem_fn=None, singular_fn=None) -> tuple:
         """Widened vocabulary variants split into (exact_stem_variants, discounted_synonym_variants),
         without scanning the full vocabulary (uses vbigram and fvocab range index)."""
@@ -666,10 +712,7 @@ class FileIndex:
             if self.db.execute("SELECT 1 FROM fvocab WHERE word=?", (t,)).fetchone():
                 v.add(t)
             if len(t) > 3:
-                grams = list({t[i:i + 2] for i in range(len(t) - 1)})
-                pool = sorted({r[0] for r in self.db.execute(
-                    f"SELECT word FROM vbigram WHERE bg IN ({','.join('?' * len(grams))})", grams)})
-                v |= set(difflib.get_close_matches(t, pool, n=3, cutoff=0.80))
+                v |= set(difflib.get_close_matches(t, self._close_pool(t), n=3, cutoff=0.80))
             stem = t[:5] if len(t) > 5 else t
             lim = 99 if len(t) > 5 else 2
             v |= {w for (w,) in self.db.execute("SELECT word FROM fvocab WHERE word>=? AND word<?", (stem, stem + "\U0010ffff"))
@@ -693,9 +736,18 @@ class FileIndex:
             syn_out[t] = sv
         return exact_out, syn_out
 
-    @staticmethod
-    def _scope(pointers, who):
+    def leave_out(self, paths) -> None:
+        """For this connection only: no search below lists these files (their stored rows are not what is on disk now)."""
+        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS left_out(path TEXT PRIMARY KEY)")
+        self.db.executemany("INSERT OR IGNORE INTO temp.left_out VALUES(?)", [(p,) for p in paths])
+        self.db.commit()
+        self._left_out = True
+
+    def _scope(self, pointers, who, by_file=True):
+        """The one scope every word-table query carries: the searched pointers, the resolved person, minus leave_out()."""
         sql, a = f" AND m.pointer IN ({','.join('?' * len(pointers))})", list(pointers)
+        if by_file and self._left_out:
+            sql += " AND m.path NOT IN (SELECT path FROM temp.left_out)"
         if who:
             sql += f" AND (m.person='' OR m.person IN ({','.join('?' * len(who))}))"
             a += list(who)
@@ -704,7 +756,7 @@ class FileIndex:
     def fts_stats_for(self, pointers, who=()) -> dict:
         """Global counts over the searched pointers (and the resolved person's folders): files, passages, passage size."""
         sql = f"SELECT COALESCE(SUM(n),0),COALESCE(SUM(passages),0),COALESCE(SUM(psize),0) FROM fts_stats m WHERE 1=1"
-        s, a = self._scope(pointers, who)
+        s, a = self._scope(pointers, who, by_file=False)
         n, passages, size = self.db.execute(sql + s, a).fetchone()
         return {"n": n, "passages": passages, "size": size}
 
@@ -747,7 +799,7 @@ class FileIndex:
 
     def folder_rows(self, pointers, who=()) -> list:
         """[(folder, n, names)] of the searched sets, the resolved person's folders and everyone's shared ones."""
-        s, a = self._scope(pointers, who)
+        s, a = self._scope(pointers, who, by_file=False)
         return [(f, n, json.loads(names)) for f, n, names in self.db.execute(
             "SELECT m.folder, m.n, m.names FROM folders m WHERE 1=1" + s, a)]
 
@@ -772,18 +824,6 @@ class FileIndex:
                 if f is not None)
         return out
 
-    def has_entries(self, pointer: str) -> bool:
-        """Does the pointer have a prepare-cache with entries (as the updater last saw it)? An index made before this
-        was recorded answers from the cache file instead."""
-        try:
-            r = self.db.execute("SELECT entries FROM pointers WHERE pointer=?", (pointer,)).fetchone()
-        except sqlite3.Error:  # locked by the updater: the cache file says it too
-            r = None
-        if r and r[0] is not None:
-            return r[0] > 0
-        from prepare_bulk import load_cache_files
-        return bool(load_cache_files(pointer))
-
     def person_paths(self, pointers) -> list:
         """The PROFILE files that make person folders, from the stored per-person groups: no prepare-cache is parsed
         and no scan of every file. Held / edited / unreviewed files count too (`seen`, small)."""
@@ -796,8 +836,8 @@ class FileIndex:
         unlisted = json.loads(r[0]) if r else {}
         return out + [f for ptr in pointers for f in unlisted.get(ptr, [])]
 
-    def fts_rows(self, paths) -> list:
-        """[(pointer, path, entry, item, tocrow)] for these indexed paths: entry shaped like candidates()'s."""
+    def fts_rows(self, paths, toc: bool = True) -> list:
+        """[(pointer, path, entry, item, tocrow)] for these indexed paths: entry shaped like candidates()'s (tocrow None without `toc`)."""
         out = []
         paths = list(paths)
         for i in range(0, len(paths), 500):
@@ -808,7 +848,7 @@ class FileIndex:
                     f"LEFT JOIN witems w ON w.path=f.path AND w.sha=f.sha256 LEFT JOIN tocpage c ON c.path=f.path AND c.sha=f.sha256 "
                     f"WHERE f.path IN ({q})", chunk):
                 out.append((ptr, path, {**(json.loads(tj) if tj else {}), "pass": True, "sha256": sha},
-                            json.loads(ij) if ij else None, json.loads(pj) if pj else None))
+                            json.loads(ij) if ij else None, json.loads(pj) if pj and toc else None))
         return out
 
     def held_candidates(self, pointers) -> list:

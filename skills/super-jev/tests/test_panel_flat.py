@@ -53,7 +53,7 @@ def counts_for(tmp_path, monkeypatch, k):
     rp.sync(sdir)
     from file_index import FileIndex
     idx = FileIndex(rp.PRINCIPAL, sdir / "index.sqlite")
-    idx.mark_stale(names[0])  # the one fallback pointer
+    idx.mark_stale(names[0])  # a stale set is no reason for an engine snapshot
     idx.close()
     import service
     snaps, shas = [], [0]
@@ -85,5 +85,5 @@ def test_panel_work_is_flat_in_connected_pointers(tmp_path, monkeypatch):
     small = counts_for(tmp_path, monkeypatch, 10)
     big = counts_for(tmp_path, monkeypatch, 60)
     print("COUNTS (snapshots, sha256) K=10:", small, "K=60:", big)
-    assert small[0] == big[0] == 1, (small, big)  # snapshots == fallback pointers
+    assert small[0] == big[0] == 0, (small, big)  # no snapshot: the index holds every set
     assert small[1] == big[1], (small, big)  # hashlib.sha256 calls

@@ -207,7 +207,7 @@ def _median_ask(tmp_path, monkeypatch, n, tag, reps=6):
     rig = Rig(monkeypatch, notes, names)
     sync(sdir)
     idx = FileIndex(PRINCIPAL, sdir / "index.sqlite")
-    idx.mark_stale("p9"); idx.db.commit(); idx.close()  # its files changed since its last refresh: it is a fallback set
+    idx.mark_stale("p9"); idx.db.commit(); idx.close()  # some file of it was edited since its last refresh
     flag(monkeypatch, True)
     counts = {"toc": 0, "word": 0, "secret": 0}
     for key, mod, attr in (("toc", ask.toc_search, "build_toc"), ("word", ask, "_index_item"), ("secret", ask, "has_secret")):
@@ -224,25 +224,28 @@ def _median_ask(tmp_path, monkeypatch, n, tag, reps=6):
             if rep:
                 ts.append(time.time() - t)
     st = trace_stage(sdir)
-    assert st["fts"]["used"] is True and any(x.startswith("p9:") for x in st["fallback"]["pointers"]), st
-    assert not [f for f in rig.opened if "stale-only" in f], rig.opened  # no fallback-only file is opened on a warm ask
+    assert st["fts"]["used"] is True and "fallback" not in st, st  # a stale set needs no path of its own
+    assert not [f for f in rig.opened if "stale-only" in f], rig.opened  # no unchanged file of a stale set is opened on a warm ask
     out = (statistics.median(ts), len(rig.opened), counts["toc"], counts["word"], counts["secret"])
     shutil.rmtree(tmp_path / tag, ignore_errors=True)  # disk is tight: the synthetic corpus goes now
     return out
 
 
+STAT_CHECK = 3600 * 15e-6  # the one step that looks at every indexed file: its stat against the memo, at most 15 us a file
+
+
 def test_ask_time_at_10x_within_10_percent_of_1x(tmp_path, monkeypatch, capsys):
-    """Local ask time, warm index, stub judge, no network. 1x holds more files than FTS_K so both runs score K files.
-    A stale set shares files with another: a warm ask opens only the served files (none of the fallback set's) and builds 0 TOC pages and 0 word entries."""
+    """Local ask time (beside the per-file stat check, STAT_CHECK), warm index, stub judge, no network. 1x holds more files than FTS_K so both runs score K files.
+    A stale set shares files with another: a warm ask opens only the served files (none of the stale set's) and builds 0 TOC pages and 0 word entries."""
     for attempt in range(3):  # a loaded machine can spike one run; the claim must hold on at least one clean pair
         r1 = _median_ask(tmp_path, monkeypatch, 400, f"x1_{attempt}")
         r10 = _median_ask(tmp_path, monkeypatch, 4000, f"x10_{attempt}")
         print(f"files=405 {r1}; files=4005 {r10}; ratio {r10[0] / r1[0]:.3f}")
         assert r1[1] == r10[1] <= 12 and r1[2:4] == r10[2:4] == (0, 0), (r1, r10)  # opened (only the served answers, same at both sizes), TOC pages, word entries
         assert r1[4] == r10[4], (r1, r10)  # same secret-scan calls
-        if r10[0] <= r1[0] * 1.10:
+        if r10[0] <= r1[0] * 1.10 + STAT_CHECK:
             break
-    assert r10[0] <= r1[0] * 1.10, (r1, r10)
+    assert r10[0] <= r1[0] * 1.10 + STAT_CHECK, (r1, r10)
 
 
 def test_person_folders_from_the_index_equal_the_cache_scan(tmp_path, monkeypatch, capsys):
@@ -262,7 +265,7 @@ def test_person_folders_from_the_index_equal_the_cache_scan(tmp_path, monkeypatc
     want = ask.people(names)
     assert want == {"nora": {"mother"}, "sam": {"brother"}}
     assert ask.people(names, idx.person_paths(names)) == want
-    assert idx.has_entries("p0") and idx.has_entries("p1")
+    assert idx.coverage()["p0"]["entries"] and idx.coverage()["p1"]["entries"]
     flag(monkeypatch, True)
     _rc, out = ask_it("what did my mom's clinic visit say", sdir, capsys)  # a person-scoped ask on the FTS path
     assert trace_stage(sdir)["fts"]["used"] is True and "/sam/" not in out
@@ -280,7 +283,7 @@ def test_a_file_shared_by_two_sets_keeps_both_complete(tmp_path):
     idx.set_complete({"set-a": [str(f)], "set-b": [str(f)]})
     cov = idx.coverage()
     assert sorted(c["complete"] for c in cov.values()) == [1, 2]  # one holds the row, the other counts it as held
-    assert ask.pointer_fallbacks(idx, {"set-a", "set-b"}, None) == {}
+    assert ask.pointer_fallbacks(idx, {"set-a": 1, "set-b": 1}) == {}
 
 
 def test_shared_file_with_owner_set_unsearched_is_still_a_candidate(tmp_path):

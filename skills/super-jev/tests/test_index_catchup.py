@@ -27,7 +27,7 @@ def asked(tmp_path, monkeypatch, capsys, *, generations=None, edit=False):
     Rig(monkeypatch, notes, names)
     sync(sdir)
     if generations:
-        monkeypatch.setattr(ask, "engine_generations", lambda: {n: generations(n) for n in names})
+        monkeypatch.setattr(ask, "engine_visible", lambda principal: {n: generations(n) for n in names})
     if edit:
         next(notes.rglob("zorblax.md")).write_text("# zorblax\nzorblax quenth shipment arrives on the ninth of June.\n")
     spawned = []
@@ -140,7 +140,7 @@ def test_a_raising_pass_backs_off_the_mismatch_bypass_for_two_minutes_and_a_succ
     notes, names, sdir = build(tmp_path, monkeypatch, 40)
     Rig(monkeypatch, notes, names)
     sync(sdir)
-    monkeypatch.setattr(ask, "engine_generations", lambda: {n: 2 for n in names})
+    monkeypatch.setattr(ask, "engine_visible", lambda principal: {n: 2 for n in names})
     spawned = []
     monkeypatch.setattr(ask, "spawn_index_updater", lambda p: spawned.append(p))
     flag(monkeypatch, True)

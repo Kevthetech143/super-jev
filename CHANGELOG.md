@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Asks answer from the word index even while sets are stale.** One edited file no longer sends its whole set to the slow read-every-file search. Every indexed file is checked against the disk by its stat at each ask; only files edited, deleted or not yet indexed since are read, at their current text, and their stored rows are left out of every search step. The word table's own ranking picks the shortlist (50 files) and the passage scorer orders it. Removed: the set-level "stale" and "index older than a day" fallbacks, `fallback_candidates`, `engine_generations`, the 40,000-entry item cache. An edit that restores size and mtime is seen too (ctime). Tests: `skills/super-jev/tests/test_index_freshness.py`.
+- **Harness-only never starts the navigation command.** The setting was checked inside the command, so a config pointing at an older script still called the paid judge for sets without local rows. The engine now refuses before starting it.
+- **A person's PROFILE written after the last index update counts at once**, and another person's files are left out of every step of an ask, not only the word search.
+- **Less repeated work per ask:** the static-embedding model loads without the hub client, close spellings come from a provable bigram cut (same words), saved answers and the pointer list are read with SQL instead of parsing every row.
+
 ## 1.0.152 — 2026-12-03
 
 - **Ask speed: persist FTS-path word items and edited-file secret verdicts.** Unvouched files on the FTS ask path now persist in a bounded cache keyed by path+sha (named by secret-scan code hash) instead of rebuilding `_index_item` and `has_secret` on every ask, edited-file secret verdicts are cached by content, and `fts_rows` skips edited files (PR 430).
