@@ -6,6 +6,7 @@
 - **Harness-only never starts the navigation command.** The setting was checked inside the command, so a config pointing at an older script still called the paid judge for sets without local rows. The engine now refuses before starting it.
 - **A person's PROFILE written after the last index update counts at once**, and another person's files are left out of every step of an ask, not only the word search.
 - **Less repeated work per ask:** the static-embedding model loads without the hub client, close spellings come from a provable bigram cut (same words), saved answers and the pointer list are read with SQL instead of parsing every row.
+- **`--exclude` no longer depends on the order the disk lists folders in.** When a link and a real folder led to the same files, whichever the disk listed first was walked, so an excluded folder could come back through the link. Real folders are now walked before links, by name, and an excluded folder stays out through any folder link to it or into it, in connect and in the updater alike.
 
 ## 1.0.152 — 2026-12-03
 

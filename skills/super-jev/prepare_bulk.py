@@ -892,7 +892,8 @@ def walk_md(root: Path, no_recurse: bool = False, others: list = None, extension
     symlinked skill folder from a skills root; os.walk(followlinks=True) does, with a guard so a link
     loop is walked once. `trace` (a dict) receives "link_dirs" (the folder each returned link sat in, parallel to
     the links) and "dups" (the folders skipped as already walked), so a caller can reuse this walk for a root inside it.
-    `excludes` (connect's --exclude, trailing slashes already stripped) keeps the walk out of a folder they name.
+    `excludes` (connect's --exclude, trailing slashes already stripped) keeps the walk out of a folder they name,
+    by its own path or through a link to it or into it.
     A folder symlink is followed when its real path is under `root`, a folder in `allow` (the other connected
     roots and --allow-target folders) or the user's home folder (installed skills are links into a release
     folder under home). A link that leaves all of them (a temp folder, /Applications, another volume) is not
@@ -933,10 +934,13 @@ def walk_md(root: Path, no_recurse: bool = False, others: list = None, extension
                 trace.setdefault("dups", []).append(dirpath)
             continue
         walked.add(real)
+        # real folders first, then links, each by name: the disk's own listing order must not decide which of two paths
+        # to one folder is walked
+        dirnames.sort(key=lambda d: (os.path.islink(os.path.join(dirpath, d)), d))
         if excludes:
-            rel_dir = os.path.relpath(dirpath, root)
             dirnames[:] = [d for d in dirnames
-                           if not _excluded(d if rel_dir == "." else f"{rel_dir.replace(os.sep, '/')}/{d}", excludes)]
+                           if not any(_excluded(os.path.relpath(p, base).replace(os.sep, "/"), excludes) for p, base in (
+                               (os.path.join(dirpath, d), root), (os.path.realpath(os.path.join(real, d)), real_root)))]
         new = []
         for d in list(dirnames):
             if os.path.islink(os.path.join(dirpath, d)):
@@ -1059,7 +1063,7 @@ def inventory(roots: list, excludes: list = None, no_recurse: bool = False,
     for root in roots:
         others = [] if not names else None  # other file types are reported only when nothing narrows by name
         tr = {}
-        glob_iter, linked = walk_md(root, no_recurse, others, extensions, trace=tr, allow=bases)
+        glob_iter, linked = walk_md(root, no_recurse, others, extensions, trace=tr, excludes=excludes, allow=bases)
         for link in tr.get("skipped_links", []):
             skip(Path(link), "linkdir")
             if link not in _RESULT["linkdirs"]:

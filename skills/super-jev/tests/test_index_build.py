@@ -323,6 +323,33 @@ def test_walk_excludes_match_connects_rule(tangle):
     assert got == want and str(tangle / "b" / "c.md") in got and str(tangle / "b" / "d" / "e.md") not in got
 
 
+@pytest.mark.parametrize("backwards", [False, True])
+def test_the_order_the_disk_lists_folders_in_changes_nothing(tmp_path, monkeypatch, backwards):
+    top = tmp_path / "top"
+    for n in ("b/c.md", "b/d/e.md", "b/d/in/f.md"):
+        touch(top / n)
+    touch(top / "a" / "g.md")
+    (top / "b" / "lnk").symlink_to(top / "b" / "d")          # beside the folder it repeats
+    (top / "a" / "lnk_in").symlink_to(top / "b" / "d" / "in")  # walked before it, and into the middle of it
+    real = os.walk
+
+    def listed(*a, **k):
+        for d, dirs, files in real(*a, **k):
+            dirs.sort(reverse=backwards)
+            yield d, dirs, files
+    monkeypatch.setattr(os, "walk", listed)
+    fi = FileIndex("t", tmp_path / "i.sqlite")
+
+    def walk(*ex):
+        updater = sorted(str(Path(p).relative_to(top)) for p in fi._walk([str(top)], list(ex)))
+        connect = sorted(str(Path(p).relative_to(top)) for p in pb.inventory([top], excludes=list(ex))[0])
+        assert updater == connect  # one rule for both
+        return updater
+    assert walk() == ["a/g.md", "a/lnk_in/f.md", "b/c.md", "b/d/e.md"]
+    assert walk("b/d") == ["a/g.md", "b/c.md"]  # no link brings an excluded folder back
+    assert walk("b/lnk") == walk()
+
+
 def test_a_root_with_an_exclude_does_not_collide_with_a_sibling_root(tmp_path):
     touch(tmp_path / "a" / "b" / "keep.md")
     touch(tmp_path / "a" / "b" / "c" / "drop.md")
