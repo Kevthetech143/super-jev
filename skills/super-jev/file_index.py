@@ -739,8 +739,7 @@ class FileIndex:
     def leave_out(self, paths) -> None:
         """For this connection only: no search below lists these files (their stored rows are not what is on disk now)."""
         self.db.execute("CREATE TEMP TABLE IF NOT EXISTS left_out(path TEXT PRIMARY KEY)")
-        self.db.executemany("INSERT OR IGNORE INTO temp.left_out VALUES(?)", [(p,) for p in paths])
-        self.db.commit()
+        self.db.executemany("INSERT OR IGNORE INTO temp.left_out VALUES(?)", [(p,) for p in paths])  # no commit: it would end the ask's snapshot
         self._left_out = True
 
     def _scope(self, pointers, who, by_file=True):

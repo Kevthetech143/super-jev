@@ -111,22 +111,60 @@ def test_two_principals_see_only_their_own_files(world, tmp_path, monkeypatch, c
     assert shown(ask_it(PLANTED[3][0], sdir, capsys)[1], "glorpen.md")
 
 
-def test_a_profile_written_after_the_update_makes_its_folder_a_persons_at_once(world, monkeypatch, capsys):
-    notes, _names, sdir, _rig = world
-    for who, rel in ("nora", "mother"), ("sam", "brother"):  # two folders of one set, connected before they had a PROFILE
-        d = notes / "p0" / who
-        d.mkdir()
-        (d / "visits.md").write_text(f"# visits\nthe tremblay clinic saw {who} in March\n")
+def two_people(notes, names=("nora", "sam")):
+    """One reviewed visits.md in a folder per person, listed by set p0; returns {name: file}."""
     cache = ask.prepare_bulk.CACHE_DIR / "p0.json"
-    rows = json.loads(cache.read_text())
-    for f in notes.glob("p0/*/visits.md"):
-        rows[str(f)] = {"sha256": hashlib.sha256(f.read_bytes()).hexdigest(), "pass": True, "description": f.parent.name, "question": ""}
+    rows, files = json.loads(cache.read_text()), {}
+    for who in names:
+        f = files[who] = notes / "p0" / who / "visits.md"
+        f.parent.mkdir()
+        f.write_text(f"# visits\nthe tremblay clinic saw {who} in March\n")
+        rows[str(f)] = {"sha256": hashlib.sha256(f.read_bytes()).hexdigest(), "pass": True, "description": who, "question": ""}
     cache.write_text(json.dumps(rows))
-    sync(sdir)
+    return files
+
+
+def profiles(notes):
     for who, rel in ("nora", "mother"), ("sam", "brother"):
         (notes / "p0" / who / "PROFILE.md").write_text(f"# {who}\nRelation: {rel}\n")
-    out = ask_it("tremblay clinic march visits for my mom", sdir, capsys)[1]
-    assert shown(out, "nora/visits.md") and "/sam/" not in out
+
+
+@pytest.mark.parametrize("question", ["tremblay clinic march visits for my mom", "Nora tremblay clinic march visits"])
+@pytest.mark.parametrize("change", ["none", "edited", "edited then indexed", "secret then indexed"])
+def test_a_late_profile_keeps_another_persons_files_out_whatever_state_they_are_in(world, capsys, question, change):
+    notes, _names, sdir, _rig = world
+    files = two_people(notes)
+    more = f"\napi key: {KEY}\n" if change.startswith("secret") else "\nthe tremblay clinic called again in march\n"
+    if change.endswith("then indexed"):
+        [f.write_text(f.read_text() + more) for f in files.values()]
+        if change.startswith("secret"):  # reviewed as it stands: the updater holds it
+            cache = ask.prepare_bulk.CACHE_DIR / "p0.json"
+            rows = json.loads(cache.read_text())
+            for f in files.values():
+                rows[str(f)]["sha256"] = hashlib.sha256(f.read_bytes()).hexdigest()
+            cache.write_text(json.dumps(rows))
+    sync(sdir)
+    if change == "edited":
+        [f.write_text(f.read_text() + more) for f in files.values()]
+    profiles(notes)
+    out = ask_it(question, sdir, capsys)[1]
+    assert "nora/visits.md" in out and "/sam/" not in out, out
+    assert stage(sdir)["index"]["fts"]["used"] is True
+
+
+def test_a_refresh_during_an_ask_loses_no_file(world, monkeypatch, capsys):
+    notes, _names, sdir, _rig = world
+    real = ask.index_gaps
+
+    def refreshed_meanwhile(*a, **k):
+        got = real(*a, **k)  # the ask has checked what the index holds; now a refresh drops the sets' rows to re-seed them
+        idx = FileIndex(PRINCIPAL, sdir / "index.sqlite")
+        for ptr in _names:
+            idx.purge(ptr)
+        idx.close()
+        return got
+    monkeypatch.setattr(ask, "index_gaps", refreshed_meanwhile)
+    assert shown(ask_it(PLANTED[0][0], sdir, capsys)[1], "zorblax.md")
     assert stage(sdir)["index"]["fts"]["used"] is True
 
 

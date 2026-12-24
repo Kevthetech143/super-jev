@@ -2696,6 +2696,7 @@ def index_panel(principal: str, sdir: Path):
     idx = None
     try:
         idx = FileIndex(principal, path)
+        idx.db.execute("BEGIN")  # one snapshot for the whole ask: a refresh landing meanwhile cannot drop rows it relies on
         rows, synced = idx.panel_rows(), idx.synced_at()
         idx.db.execute("SELECT COUNT(*) FROM files").fetchone()
     except Exception as e:  # noqa: BLE001 -- sqlite3.DatabaseError and friends: today's path runs
@@ -3892,13 +3893,17 @@ def profile_paths(paths) -> list:
 
 def folder_profiles(question: str, paths) -> list:
     """The PROFILE files on disk now in the folders of `paths`: one written after the updater ran counts at once. A question
-    without a relation word or "I"/"my" can only mean a folder it names (question_people), so only those are looked at."""
+    without a relation word or "I"/"my" can only mean a folder it names (question_people), so those are looked at first; if
+    one is a person's, every folder is, since everyone else's files must be known to be left out."""
     asked = set(re.findall(r"[^\W\d_]+", fold(question)))
     anyone = asked & (FIRST_PERSON | GROUP_WORDS | RELATIONS.keys() | {r + "s" for r in RELATIONS})
+    def on_disk(folders):
+        return [f for d in folders for n in PROFILE_NAMES if os.path.isfile(f := os.path.join(d, n))]
     dirs = {os.path.dirname(p) for p in paths}
-    if not anyone:  # a person folder is the PROFILE's own folder or the one above it
-        dirs = {d for d in dirs if asked & set(re.findall(r"[^\W\d_]+", fold("/".join(d.rsplit("/", 2)[-2:]))))}
-    return [f for d in dirs for n in PROFILE_NAMES if os.path.isfile(f := os.path.join(d, n))]
+    # a person folder is the PROFILE's own folder or the one above it
+    if not anyone and not on_disk(d for d in dirs if asked & set(re.findall(r"[^\W\d_]+", fold("/".join(d.rsplit("/", 2)[-2:]))))):
+        return []
+    return on_disk(dirs)
 
 def person_homes(pointers: list, paths=None) -> dict:
     """{person folder: (name, relation words)}. `paths`: the PROFILE files already listed by the file index (the
@@ -4247,8 +4252,9 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
             coverage = idx_read.coverage()
             served = index_served(coverage, [p for p in pointers if p not in index_fb])
             held_by = set(served)
-            homes = person_homes(pointers, idx_read.person_paths(served)
-                                 + folder_profiles(question, (p for ptr, p, *_ in idx_read.file_shas() if ptr in held_by))
+            # every file an ask can name: indexed, edited (read as it is now) or held (named as held)
+            files = [r for r in idx_read.file_shas() if r[0] in held_by] + idx_read.edited_candidates(served) + idx_read.held_candidates(served)
+            homes = person_homes(pointers, idx_read.person_paths(served) + folder_profiles(question, (r[1] for r in files))
                                  + [p for ptr in pointers if ptr not in served for p in load_cache_files(ptr)])
         else:
             homes = person_homes(pointers)
@@ -4599,6 +4605,7 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
             by_path = ({p: (ptr_, e) for p, (ptr_, e, _t) in ix_store.rows(to_check).items()} if ix_store else
                        {p: (ptr_, e) for ptr_, p, e in icands})
             by_path.update({p: (ptr_, e) for ptr_, p, e in icands if p in fb_paths and p in by_path})  # the entry this ask read it under
+            idx_read.db.rollback()  # the snapshot is over: index_verify may write (mark_stale)
             to_check, vinfo = index_verify(idx_read, to_check, by_path, edited)
             _STAGE["index"].update({"verified": vinfo["verified"], "mismatch": vinfo["mismatch"][:STAGE_LIST_CAP],
                                     "gone": vinfo["gone"][:STAGE_LIST_CAP]})

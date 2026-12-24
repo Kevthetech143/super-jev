@@ -6,7 +6,9 @@
 - **Harness-only never starts the navigation command.** The setting was checked inside the command, so a config pointing at an older script still called the paid judge for sets without local rows. The engine now refuses before starting it.
 - **A person's PROFILE written after the last index update counts at once**, and another person's files are left out of every step of an ask, not only the word search.
 - **Less repeated work per ask:** the static-embedding model loads without the hub client, close spellings come from a provable bigram cut (same words), saved answers and the pointer list are read with SQL instead of parsing every row.
-- **The updater's walk lists what connect lists when a folder has two paths and one is excluded**, whatever order the disk returns folders in. It used to report such files as new and unreviewed on some disks. What connect admits is unchanged.
+- **The updater's walk follows connect when a folder has two paths and one is excluded**, whatever order the disk returns folders in. It used to report such files as new and unreviewed on some disks. In unusual link layouts it can still list a file connect does not; such a file is only noted, never served. What connect admits is unchanged.
+- **A late PROFILE also covers edited and held files, and questions that name the person.** Another person's file could be listed when it was edited or held at the last index update, or when the question used a name and not "my mom".
+- **One ask reads the index from one snapshot**, so a refresh that lands during it no longer makes it lose files.
 
 ## 1.0.152 — 2026-12-03
 
