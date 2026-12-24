@@ -86,7 +86,7 @@ class Rig:
             return real(p)
         monkeypatch.setattr(Path, "read_bytes", counting)
         monkeypatch.setattr(ask, "spawn_index_updater", lambda principal: None)
-        monkeypatch.setattr(ask, "engine_visible", lambda principal: set(self.names))  # the engine's authorized list
+        monkeypatch.setattr(ask, "engine_visible", lambda principal: dict.fromkeys(self.names, 1))  # the engine's authorized list
 
     def memory(self, req):
         if req["action"] == "cached":
@@ -200,21 +200,15 @@ def test_missing_index_falls_back_with_reason(tmp_path, monkeypatch, capsys):
     assert stage["used"] is False and stage["fallback"] == "index missing"
 
 
-@pytest.mark.parametrize("damage,reason", [("corrupt", "index corrupt"), ("old", "index stale")])
-def test_corrupt_or_stale_index_falls_back(tmp_path, monkeypatch, capsys, damage, reason):
+def test_corrupt_index_falls_back(tmp_path, monkeypatch, capsys):
     notes, names, sdir = build(tmp_path, monkeypatch, 30)
     Rig(monkeypatch, notes, names)
     sync(sdir)
-    if damage == "corrupt":
-        (sdir / "index.sqlite").write_bytes(b"not a database" * 50)
-    else:
-        from file_index import FileIndex
-        i = FileIndex(PRINCIPAL, sdir / "index.sqlite")
-        i.db.execute("UPDATE meta SET v='1'"); i.db.commit(); i.close()
+    (sdir / "index.sqlite").write_bytes(b"not a database" * 50)
     flag(monkeypatch, True)
     _rc, out = ask_it(PLANTED[2][0], sdir, capsys)
     stage = json.loads(Path(sdir / "traces.jsonl").read_text().splitlines()[-1])["stages"]["index"]
-    assert stage["used"] is False and stage["fallback"].startswith(reason) and "wumpet.md" in out
+    assert stage["used"] is False and stage["fallback"].startswith("index corrupt") and "wumpet.md" in out
 
 
 def test_updater_is_detached_not_inline(tmp_path, monkeypatch, capsys):

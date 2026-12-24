@@ -60,7 +60,7 @@ def world(tmp_path, monkeypatch):
             cache[req["ticket"][3:]] = {"answer": req["answer"], "evidence": req["evidence"]}
             return {"status": "saved"}
         if act == "cached":
-            hit = cache.get(req["question"])
+            hit = cache.get(req["question"]) or cache.get(req.get("alsoQuestion"))
             return ({"status": "verified-cache-hit", "answer": hit["answer"], "evidence": hit["evidence"]}
                     if hit else {"status": "cache-miss"})
         if act == "forget":

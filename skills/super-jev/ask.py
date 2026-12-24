@@ -2366,6 +2366,13 @@ def connector_names(ptr: str) -> list:
     return (auto_heal._report_for(ptr, prepare_bulk.CACHE_DIR)[0] or {}).get("names") or []
 
 
+def scratch_file(path: str, ptr: str) -> bool:
+    """prepare_bulk.is_test_material() for a file of this set: a file its connector named exactly is judged by its folder.
+    The connector's report is opened only for the few paths where being named makes a difference."""
+    whole, folder = prepare_bulk.is_test_material(path), prepare_bulk.is_test_material(path, True)
+    return whole if whole == folder or not prepare_bulk.named_exactly(Path(path).name, connector_names(ptr)) else folder
+
+
 _EDITED_MEMO = [None]  # {key: bool} while one lookup() runs, so each edited file is scanned once per ask; None outside an ask
 
 
@@ -2397,10 +2404,9 @@ def candidate_files(pointers: list, exclude=(), done=()):
     (`done`, which the caller fills), so a set that cannot read its copy never hides a good copy in another set.
     The one list that word search and the edited-file count both start from."""
     for ptr in pointers:
-        names = connector_names(ptr)
         for path, entry in load_cache_files(ptr).items():
             if (path in done or path in exclude or not isinstance(entry, dict) or not entry.get("pass")
-                    or prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(Path(path).name, names))):
+                    or scratch_file(path, ptr)):
                 continue
             yield ptr, path, entry
 
@@ -2517,6 +2523,13 @@ def sha_of(path: str, reads):
     return got[1] if got else None
 
 
+def shas_of(paths, reads) -> dict:
+    """{path: sha_of(path)} for many files, the memo's rows read in one pass."""
+    memo = _ACTIVE_MEMO[0]
+    known = memo.current(paths) if memo else {}
+    return {p: known[p] if p in known else sha_of(p, reads) for p in paths}
+
+
 ZOOM_FAILED = "zoom failed: {reason}; read list from word search only"
 NO_SPAN_OUTLINE = "no span: the outline passage scored best"
 NO_SPAN_WHOLE = "no span: the file has no named parts the zoom chose; it was read whole"
@@ -2575,14 +2588,14 @@ def toc_corpus(cands, reads, fb_paths=None) -> dict:
     return corpus
 
 
-def edited_held(pointers: list, exclude=(), reads=None) -> dict:
+def edited_held(pointers: list, exclude=(), reads=None, cands=None) -> dict:
     """The one count of files left out because they were edited since their set's last refresh and a
     refresh would not admit them. Worked out once per searched set from the files a search would open,
     whichever search path (routing, word search, a later one) skips them. Split by what would help:
     {"secret": its current text holds a secret (held: the value must go), "stuck": too big or out of the
-    set's scope (a refresh would hold it again), "refresh": a refresh will review it}."""
+    set's scope (a refresh would hold it again), "refresh": a refresh will review it}. `cands`: judge only these."""
     done, why = set(), {}  # done: some set reads the file; why: the first set's reason it cannot
-    for ptr, path, entry in candidate_files(pointers, exclude, done):
+    for ptr, path, entry in (candidate_files(pointers, exclude, done) if cands is None else cands):
         sha = sha_of(path, reads)
         if sha is None:
             continue  # removed: not an edited file
@@ -2616,7 +2629,6 @@ INDEX_RERUN = "index-rerun.marker"  # touched by an updater that found the lock 
 INDEX_FAIL_STAMP = "index-fail.stamp"  # touched when an updater pass raises; a success removes it
 INDEX_FAIL_COOLDOWN_SECS = 120  # while it is younger, a generation mismatch does not skip the spawn throttle (a failing pass would repeat)
 INDEX_WALK_STAMP = "index-walk.stamp"  # the last root walk; the updater walks the roots at most once per auto_heal.SCAN_SECS
-INDEX_MAX_AGE_SECS = 24 * 3600   # an index not synced for a day is stale: today's path runs
 INDEX_SPAWN_EVERY_SECS = 600     # detached updater after an ask, at most this often (sooner on a served mismatch)
 
 def index_enabled() -> bool:
@@ -2632,42 +2644,31 @@ def index_enabled() -> bool:
         return True
 
 def engine_visible(principal: str):
-    """Names of the pointers the engine says this principal is authorized on right now (one SELECT, no snapshot,
-    no hashing), or None when the engine DB cannot be read (the caller then runs today's path)."""
+    """{pointer name: generation} of the pointers the engine says this principal is authorized on right now (one SELECT, no
+    snapshot, no hashing), or None when the engine DB cannot be read (the caller then runs today's path)."""
     try:
         target = _engine_target()
         db = _engine_module(target[0]).load_config(target[1])["db"]
         with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as c:
-            return {n for n, b in c.execute("SELECT name, body FROM pointers") if principal in json.loads(b).get("principals", [])}
+            return dict(c.execute("SELECT name, json_extract(body,'$.generation') FROM pointers "
+                                  "WHERE EXISTS (SELECT 1 FROM json_each(body,'$.principals') WHERE value=?)", (principal,)))
     except Exception:  # noqa: BLE001
         return None
 
-def engine_generations():
-    """{pointer name: generation} as the registry holds them right now (one SELECT), or None when unreadable."""
-    try:
-        target = _engine_target()
-        db = _engine_module(target[0]).load_config(target[1])["db"]
-        with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as c:
-            return {n: json.loads(b).get("generation") for n, b in c.execute("SELECT name, body FROM pointers")}
-    except Exception:  # noqa: BLE001
-        return None
-
-def pointer_fallbacks(idx, allowed, gens) -> dict:
-    """{pointer: reason} for every pointer the engine lists that the index does not hold completely and currently.
-    The one rule: the index answers only for a pointer whose indexed generation equals the registry's, that is not
-    stale, whose files it holds (count > 0 when the pointer has files) and all of them; every other pointer is
-    served by today's path for that pointer."""
+def pointer_fallbacks(idx, allowed) -> dict:
+    """{pointer: reason} for every pointer of `allowed` ({name: registry generation}) whose file list the index does not
+    hold completely and currently: its indexed generation is not the registry's, or files are missing. For these the
+    ask takes the file list from the prepare-cache (index_gaps); their unchanged files are still served by the index.
+    A stale pointer (some file edited since its refresh) is no gap: every file is checked on its own, at every ask."""
     cov, out = idx.coverage(), {}
     for name in sorted(allowed):
         c = cov.get(name)
         if c is None:
             out[name] = "not indexed"
+        elif c["generation"] != allowed[name]:
+            out[name] = "generation mismatch (index holds an older refresh)"
         elif c.get("fts_pending"):
             out[name] = "index update running for it"
-        elif c["stale"]:
-            out[name] = "stale (files changed since its last refresh)"
-        elif gens is not None and name in gens and c["generation"] != gens[name]:
-            out[name] = "generation mismatch (index holds an older refresh)"
         elif c["entries"] and not c["files"] and c["complete"] != 2:
             out[name] = f"0 files indexed ({c['entries']} in its catalog)"
         elif c["entries"] and c["complete"] not in (1, 2):
@@ -2695,14 +2696,14 @@ def index_panel(principal: str, sdir: Path):
     idx = None
     try:
         idx = FileIndex(principal, path)
+        idx.db.execute("BEGIN")  # one snapshot for the whole ask: a refresh landing meanwhile cannot drop rows it relies on
         rows, synced = idx.panel_rows(), idx.synced_at()
         idx.db.execute("SELECT COUNT(*) FROM files").fetchone()
     except Exception as e:  # noqa: BLE001 -- sqlite3.DatabaseError and friends: today's path runs
         if idx:
             idx.close()
         return None, None, index_unusable(e), {}
-    why = ("index empty (never synced)" if not rows or synced is None else
-           f"index stale (synced {int((time.time() - synced) / 3600)}h ago)" if time.time() - synced > INDEX_MAX_AGE_SECS else "")
+    why = "index empty (never synced)" if not rows or synced is None else ""
     allowed = None if why else engine_visible(principal)
     if not why and allowed is None:
         why = "engine pointer list unreadable"
@@ -2713,17 +2714,16 @@ def index_panel(principal: str, sdir: Path):
     # neither its files nor its status are used. A pointer new to the engine (not yet indexed) is served by today's path.
     rows = [r for r in rows if r.get("pointer") in allowed]
     try:
-        fb = pointer_fallbacks(idx, allowed, engine_generations())
+        fb = pointer_fallbacks(idx, allowed)
     except Exception as e:  # noqa: BLE001 -- an index that cannot say what it holds is not used
         idx.close()
         return None, None, index_unusable(e), {}
-    return idx, {"pointers": [r for r in rows if r.get("pointer") not in fb]}, None, fb
+    return idx, {"pointers": [r for r in rows if not fb.get(r.get("pointer"), "").startswith("generation mismatch")]}, None, fb
 
 def index_candidates(idx, pointers, exclude=()):
     """candidate_files() from the index rows: same filters, no prepare-cache parse, no file opened."""
-    names = {p: connector_names(p) for p in pointers}
     return [(ptr, path, entry) for ptr, path, entry in idx.candidates(pointers)
-            if path not in exclude and not prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(Path(path).name, names[ptr]))]
+            if path not in exclude and not scratch_file(path, ptr)]
 
 def index_failed(idx, error):
     """The index could not be read mid-ask (locked by the updater, damaged): close it and let today's path answer, the
@@ -2745,12 +2745,35 @@ def index_served(cov, ptrs) -> list:
             return keep
         ptrs = keep
 
-def fallback_candidates(idx, ptrs, ix_ptrs, exclude=()):
-    """candidate_files() for the pointers the index does not hold (today's path, from their prepare-cache), minus the files
-    the index already serves under a pointer it does hold. Returns [(pointer, path, entry)]."""
-    ix = set(ix_ptrs)
-    return [(ptr, path, entry) for ptr, path, entry in candidate_files(ptrs, exclude)
-            if idx.owner_of(path) not in ix]
+def index_gaps(idx, ptrs, partial, out_of_scope_fn, reads) -> tuple:
+    """What the index cannot answer for in this ask, file by file: (cands [(pointer, path, entry)] to read at their current
+    text, drop {paths} whose stored rows must not be used). Every indexed file of the searched pointers is checked against
+    the disk by its stat key (StatSha; hashed only when that moved), so an edit or a delete shows at once, whatever the
+    updater has seen. `partial`: pointers whose file list comes from the prepare-cache (pointer_fallbacks, or a set whose
+    files are held under a set not searched here): a file is served by the index only at that list's reviewed sha."""
+    searched = set(ptrs)
+    rows = {path: (ptr, sha, usable) for ptr, path, sha, usable in idx.file_shas() if ptr in searched}
+    now = shas_of(rows, reads)
+    drop = {p for p, (_ptr, sha, usable) in rows.items() if not usable or now[p] != sha}
+    cands = {p: (rows[p][0], p, e) for p, e in idx.entries_of(p for p in drop if now[p] is not None).items()}
+    drop |= {p for p in rows if out_of_scope_fn(p)}  # another person's file: no step of this ask may list it
+    cands.update({c[1]: c for c in idx.edited_candidates(ptrs)})
+    if partial:
+        listed = {}
+        for ptr, path, entry in candidate_files(partial, listed):
+            listed[path] = (ptr, path, entry)
+        lacking = set(partial)
+        for path, (ptr, sha, _usable) in rows.items():
+            if path not in listed:
+                if ptr in lacking:  # its refreshed list no longer names it
+                    drop.add(path)
+                    cands.pop(path, None)
+            elif listed[path][2].get("sha256") != sha:
+                drop.add(path)
+        for path, c in listed.items():
+            if path not in rows or path in drop:
+                cands[path] = c
+    return [(ptr, p, e) for ptr, p, e in cands.values() if not out_of_scope_fn(p) and not scratch_file(p, ptr)], drop
 
 def _mark_stale(idx, ptr) -> None:
     try:
@@ -2826,7 +2849,9 @@ def index_after_ask(principal: str, sdir: Path) -> None:
 
 FTS_TF_CAP = 4  # most times a word is repeated in a file's FTS body (bm25 saturates anyway)
 FTS_COMMIT_EVERY = 200  # files the updater writes between commits (a stopped run keeps what it did; readers see it)
-FTS_K = 200  # files per shortlist (word bm25, TOC): a constant, so the re-score is O(K) at any corpus size
+FTS_K = 200  # files in the TOC shortlist the zoom judges: a constant, so the work is O(K) at any corpus size
+WORD_K = 50  # files in the word shortlist: the word table's own bm25 picks them, the passage scorer only orders them. More
+# files made answers worse and slower: long logs that hold every common word came back in and outscored the right note
 
 def _label_key(entry: dict) -> str:
     return hashlib.sha256(f"{entry.get('description') or ''}\0{entry.get('question') or ''}".encode()).hexdigest()[:16]
@@ -2890,10 +2915,10 @@ def toc_match(terms) -> str:
     tq = sorted({t[:5] if len(t) > 5 else t for t in terms})
     return "toc : (" + " OR ".join(f'"{q}"*' for q in tq) + ")" if tq else ""
 
-def fts_pick(idx, question: str, pointers: list, who, out_of_scope_fn):
+def fts_pick(idx, question: str, pointers: list, who, out_of_scope_fn, gaps=()):
     """The O(K) read path: (candidates [(ptr, path, entry)], items {path: word item}, toc rows, fts numbers for
-    word_search, trace), or (None, why) to run the S3a path. Takes the top FTS_K files by bm25 on the question's
-    words and the top FTS_K by bm25 on the TOC words, plus the few edited files; nothing else is touched."""
+    word_search, trace), or (None, why) to run the S3a path. Takes the top WORD_K files by bm25 on the question's
+    words and the top FTS_K by bm25 on the TOC words, plus index_gaps' files (`gaps`), read at their current text."""
     ok, why = idx.fts_usable(FTS_VERSION)
     if not ok:
         return None, why
@@ -2911,31 +2936,31 @@ def fts_pick(idx, question: str, pointers: list, who, out_of_scope_fn):
             tv = variants[t] | syn_variants[t]
             df[t] = idx.fts_df("body : (" + _fts_q(tv) + ")", pointers, who) if tv else 0
         allv = set().union(*variants.values(), *syn_variants.values()) if terms else set()
-        wtop = idx.fts_top("body : (" + _fts_q(allv) + ")", pointers, FTS_K, who) if allv else []
-        ttop = idx.fts_top(toc_match(terms), pointers, FTS_K, who)
-        if len(ttop) < FTS_K:  # the TOC shortlist ties fall back to path order: pad with the first paths, as it does
+        wtop = idx.fts_top("body : (" + _fts_q(allv) + ")", pointers, WORD_K, who) if allv else []
+        # the TOC shortlist and rows feed the zoom, whose picks are judge calls: harness-only has none
+        zoomed = not _STAGE.get("harness_only")
+        ttop = idx.fts_top(toc_match(terms), pointers, FTS_K, who) if zoomed else []
+        if zoomed and len(ttop) < FTS_K:  # the TOC shortlist ties fall back to path order: pad with the first paths, as it does
             ttop += [p for p in idx.fts_first_paths(pointers, FTS_K, who) if p not in set(ttop)][:FTS_K - len(ttop)]
         stats = idx.fts_stats_for(pointers, who)
-        rows = idx.fts_rows(list(dict.fromkeys(wtop + ttop)))
+        rows = idx.fts_rows(list(dict.fromkeys(wtop + ttop)), toc=zoomed)
     except sqlite3.Error as e:
         return None, f"fts query failed ({type(e).__name__})"
-    names = {p: connector_names(p) for p in pointers}
     cands, items, trows = [], {}, {}
     for ptr, path, entry, item, trow in rows:
-        if out_of_scope_fn(path) or prepare_bulk.is_test_material(path, prepare_bulk.named_exactly(Path(path).name, names[ptr])):
+        if out_of_scope_fn(path) or scratch_file(path, ptr):
             continue
         cands.append((ptr, path, entry))
         if item:
             items[path] = item
         if trow:
             trows[path] = trow
-    edited = [c for c in idx.edited_candidates(pointers) if not out_of_scope_fn(c[1])]
-    cands += edited
+    cands += gaps
     fts = {"n": stats["n"], "passages": stats["passages"], "size": stats["size"], "df": df,
            "variants": variants, "syn_variants": syn_variants, "terms": list(terms),
-           "local": {c[1] for c in edited}}
+           "local": {c[1] for c in gaps}, "known": idx.fts_has_words}
     return (cands, items, trows, fts,
-            {"used": True, "k": FTS_K, "word_candidates": len(wtop), "toc_candidates": len(ttop), "edited": len(edited),
+            {"used": True, "k": WORD_K, "word_candidates": len(wtop), "toc_candidates": len(ttop), "edited": len(gaps),
              "corpus_files": stats["n"]}), None
 
 def index_sync(principal: str, sdir: Path) -> int:
@@ -2998,6 +3023,7 @@ def _index_sync(principal: str, sdir: Path) -> int:
         if index_unusable(e).startswith("index busy"):
             return 0  # an old reader still holds the file (WAL conversion blocked): the next spawn retries
         raise
+    memo = use_stat_memo(principal)
     try:
         hashed, expected = 0, {}
         reports = {r["pointer"]: auto_heal._report_for(r["pointer"], prepare_bulk.CACHE_DIR)[0] or {} for r in rows}
@@ -3024,7 +3050,8 @@ def _index_sync(principal: str, sdir: Path) -> int:
             walk = walk_due or idx.generation_of(ptr) is None  # a pointer new to the index (or just purged) is always walked
             walked = walked or walk
             hashed += idx.update(ptr, entries=entries, roots=roots, excludes=reports[ptr].get("excludes"), walk=walk,
-                               allow_targets=reports[ptr].get("allowTargets"))["hashed"]
+                               allow_targets=reports[ptr].get("allowTargets"), memo=memo)["hashed"]
+        flush_stat_memo()
         if walked:
             try:
                 wstamp.touch()
@@ -3226,9 +3253,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
     # item_cache: with the FTS path (no index_path) the unvouched files' word items still persist between asks, in a
     # separate file, valid only for the sha of the bytes just read (so the secret scan runs once per sha, not per ask).
     cache = _load_word_index(item_cache) if item_cache and index_path is None else {}
-    if len(cache) > 40000:
-        cache = {}  # bounded: never-used entries (deleted files) cannot grow the file without end; it refills
-    cdirty = False
+    cdirty, cused = False, {}
     for ptr, path, entry in (candidate_files(pointers, done=docs) if candidates is None else candidates):
         if path in docs:
             continue
@@ -3256,6 +3281,8 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             item = index.get(path)
             if not _valid_item(item, sha) and cache:
                 item = cache.get(path)
+                if _valid_item(item, sha):
+                    cused[path] = item
             if not _valid_item(item, sha):
                 if text is None:
                     text = raw.decode("utf-8", "replace")
@@ -3264,7 +3291,7 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                     index[path] = item
                     dirty = True
                 elif item_cache:
-                    cache[path] = item
+                    cused[path] = item
                     cdirty = True
             if item.get("secret") and sha == entry.get("sha256"):  # reviewed bytes the secret scan now holds
                 if held is not None:
@@ -3282,8 +3309,8 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
                       item["heading"], str(entry.get("description") or ""), str(item.get("sha") or entry.get("sha256") or ""))
     if dirty and index_path:
         _save_word_index(index_path, index)
-    if cdirty:
-        _save_word_index(item_cache, cache)
+    if cdirty or len(cache) > 2 * len(cused) + 200:  # only a handful of files are read per ask: old entries go, so loading stays cheap
+        _save_word_index(item_cache, {**(cache if len(cache) <= 2 * len(cused) + 200 else {}), **cused})
     if not docs:
         return []
     _STAGE["word_changed"] = changed[:STAGE_LIST_CAP]
@@ -3296,7 +3323,8 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             variants.setdefault(t, set())
             syn_variants.setdefault(t, set())
         if local:
-            lvocab = sorted(set().union(*(set(d[1]) | set(d[3]) for d in local.values())))
+            lwords = set().union(*(d[1].keys() | d[3].keys() for d in local.values()))
+            lvocab = sorted(lwords - fts["known"](lwords))  # the stored words' variants are in fts["variants"] already
             lv, lsv = lexical_wide.wide_term_variants(terms, lvocab)
             if qfused:
                 _merge_fused_variants(lv, lsv, qfused & set(lvocab), _fused_bigram_parents(question))
@@ -3440,16 +3468,14 @@ def word_search(question: str, pointers: list, limit: int = WORD_HITS, skip=(), 
             for p in local_set:
                 if p in docs and p not in skip_set:
                     d = docs[p]
-                    mt = hybrid_vec.build_meta_terms_text(p, heading=d[6], toc_desc=d[7], whole=d[1])
-                    extra_vec_docs[p] = (d[0], hybrid_vec.doc_signature(d[8], mt), mt)
+                    extra_vec_docs[p] = (d[0], hybrid_vec.doc_signature(d[8], d[7]), lambda p=p, d=d: hybrid_vec.build_meta_terms_text(
+                        p, heading=d[6], toc_desc=d[7], whole=d[1]))  # (built only when no vector of these bytes is stored)
             v_scope_ptrs = list(pointers) if vec_pointers is None else list(vec_pointers)
-            names_map = {p: connector_names(p) for p in set(pointers) | set(v_scope_ptrs)}
             vec_paths, v_ptrs, vtrace = hybrid_vec.search_index_sqlite(
                 question, vec_db, v_scope_ptrs, vec_who,
                 skip=skip_set | set(extra),
                 out_of_scope_fn=vec_out_of_scope,
-                test_material_fn=lambda path, ptr: prepare_bulk.is_test_material(
-                    path, prepare_bulk.named_exactly(Path(path).name, names_map.get(ptr, set()))),
+                test_material_fn=scratch_file,
                 extra_docs=extra_vec_docs,
                 cache_path=vec_cache_path,
                 top_k=hybrid_vec.VEC_TOP_K,
@@ -3654,6 +3680,35 @@ def best_line(question: str, chunks: list, i: int) -> int:
     hits = [term_hits(terms, row) for row in rows]
     return first + max(range(len(rows)), key=lambda k: (hits[k], -k)) if rows else first
 
+RECIPE_FILE = "recipe-status.json"  # in the principal's state dir: {"registry": its stat key, "status": {pointer: status}}
+
+def recipe_status(ptr: str, principal: str):
+    """The status of the pointer's recorded connect recipe ("ok" / "no-recipe" / ...), or None when unreadable. Only words a
+    hint, so it is kept while the registry file is unchanged: parsing the whole registry for it took 0.2 s of every ask."""
+    path, key, saved = state_dir(principal) / RECIPE_FILE, None, {}
+    try:
+        target = _engine_target()
+        st = os.stat(_engine_module(target[0]).load_config(target[1])["registry"])
+        key = [st.st_size, st.st_mtime_ns, st.st_ino]
+        got = json.loads(path.read_text())
+        saved = got["status"] if got.get("registry") == key and isinstance(got.get("status"), dict) else {}
+    except Exception:  # noqa: BLE001 -- no memo: the engine is asked
+        pass
+    if ptr in saved:
+        return saved[ptr]
+    try:
+        status = memory({"action": "recipe", "pointer": ptr, "principal": principal}).get("status")
+    except Exception:
+        return None
+    if key and status in ("ok", "no-recipe"):
+        try:
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"registry": key, "status": {**saved, ptr: status}}))
+            tmp.replace(path)
+        except OSError:
+            pass  # best effort
+    return status
+
 def refresh_hint(ptr: str, principal: str, kind: str) -> str:
     """A stale pointer's files changed since connect; say the exact command that re-prepares it."""
     if not kind.startswith(("preparation-required", "refresh-required")):
@@ -3673,10 +3728,7 @@ def refresh_hint(ptr: str, principal: str, kind: str) -> str:
     # Not built by prepare_bulk: the ask already replayed its recorded connect recipe
     # (auto_heal.reconnect_recipe), or it has none and the prepare_bulk command below
     # would not rebuild it. One reconnect through the connector records a recipe.
-    try:
-        recipe = memory({"action": "recipe", "pointer": ptr, "principal": principal}).get("status")
-    except Exception:
-        recipe = None
+    recipe = recipe_status(ptr, principal)
     if recipe == "ok":
         return (f"; its files changed since connect and replaying its connect recipe failed "
                 f"(see {auto_heal.LOG_PATH})")
@@ -3823,6 +3875,7 @@ def _profile_home(path: str):
     return str(home), home.name.lower(), {RELATIONS[w] for w in re.findall(r"[a-z]+", rel) if w in RELATIONS}
 
 PROFILE_NAMES = ("PROFILE.md", "profile.md")
+PROFILE_KEY = re.compile(rb'/profile(?:\.[^"/\\.]*)?(")\s*:', re.I)  # a prepare-cache key ending in a PROFILE file
 
 def profile_paths(paths) -> list:
     """The PROFILE files among `paths`, plus a PROFILE file on disk in a folder holding one of them: a PROFILE left
@@ -3837,6 +3890,20 @@ def profile_paths(paths) -> list:
     for d in sorted(dirs - have):
         out += [f for n in PROFILE_NAMES if os.path.isfile(f := os.path.join(d, n))][:1]
     return out
+
+def folder_profiles(question: str, paths) -> list:
+    """The PROFILE files on disk now in the folders of `paths`: one written after the updater ran counts at once. A question
+    without a relation word or "I"/"my" can only mean a folder it names (question_people), so those are looked at first; if
+    one is a person's, every folder is, since everyone else's files must be known to be left out."""
+    asked = set(re.findall(r"[^\W\d_]+", fold(question)))
+    anyone = asked & (FIRST_PERSON | GROUP_WORDS | RELATIONS.keys() | {r + "s" for r in RELATIONS})
+    def on_disk(folders):
+        return [f for d in folders for n in PROFILE_NAMES if os.path.isfile(f := os.path.join(d, n))]
+    dirs = {os.path.dirname(p) for p in paths}
+    # a person folder is the PROFILE's own folder or the one above it
+    if not anyone and not on_disk(d for d in dirs if asked & set(re.findall(r"[^\W\d_]+", fold("/".join(d.rsplit("/", 2)[-2:]))))):
+        return []
+    return on_disk(dirs)
 
 def person_homes(pointers: list, paths=None) -> dict:
     """{person folder: (name, relation words)}. `paths`: the PROFILE files already listed by the file index (the
@@ -3867,20 +3934,30 @@ def fleet_people() -> dict:
     does; nothing else of another agent's sets is opened. The owner ("self") is nobody else's person: left out."""
     paths = set()
     for f in sorted(prepare_bulk.CACHE_DIR.glob("*.json")) if prepare_bulk.CACHE_DIR.is_dir() else ():
+        if f.name.endswith("-report.json"):
+            continue
         try:
             raw = f.read_bytes()
-            if b"rofile." not in raw and b"ROFILE." not in raw:
-                continue
-            data = json.loads(raw)
-        except (OSError, ValueError):
+        except OSError:
             continue
-        if isinstance(data, dict):
-            paths.update(p for p in data if isinstance(p, str) and Path(p).stem.lower() == "profile")
+        for m in PROFILE_KEY.finditer(raw):  # the keys are paths: found without parsing every set's cache
+            start = raw.rfind(b'"', 0, m.start())
+            while start > 0 and raw[start - 1:start] == b"\\":
+                start = raw.rfind(b'"', 0, start)
+            try:
+                paths.add(json.loads(raw[start:m.end(1)]))
+            except ValueError:
+                continue
     homes = {}
     for path in sorted(paths):
         if home := _profile_home(path):
             homes.setdefault(home[0], (home[1], set()))[1].update(home[2])
     return {n: r for n, r in people_of(homes).items() if r and "self" not in r}
+
+def may_name_someone(question: str) -> bool:
+    """False when named_people() finds nobody whatever the folders are called: no capitalised word past the first, no possessive."""
+    toks = re.findall(r"[^\W\d_]+(?:['\u2019]s\b)?", question, re.I)
+    return any(t[:1].isupper() for t in toks[1:]) or any(re.search(r"['\u2019]s$", t, re.I) for t in toks)
 
 def named_people(question: str, folks: dict) -> set:
     """The person folders the question names AS A PERSON. A name is a run of capitalised words (not the question's
@@ -4066,10 +4143,10 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     elif replay:
         cache = {"status": "skipped (replay)"}
     else:
-        cache = memory({"action": "cached", "principal": principal, "question": norm_q(question)})
-        if cache.get("status") != "verified-cache-hit" and norm_q(question) != question:
-            # An answer saved before matching was normalised sits under the caller's exact wording.
-            cache = memory({"action": "cached", "principal": principal, "question": question})
+        hybrid_vec.warm()  # beside the disk reads from here on
+        # An answer saved before matching was normalised sits under the caller's exact wording.
+        cache = memory({"action": "cached", "principal": principal, "question": norm_q(question),
+                        **({"alsoQuestion": question} if norm_q(question) != question else {})})
     cache_stage = {"result": cache.get("status"), "checked": len(cache.get("checked") or [])}
     withheld = set()
     if cache.get("status") == "verified-cache-hit":
@@ -4098,10 +4175,11 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
             _STAGE["index"]["fallback"] = {"pointers": [f"{n}: {r}" for n, r in list(index_fb.items())[:STAGE_LIST_CAP]]}
             _STAGE["index_gen_mismatch"] = any(r.startswith(("generation mismatch", "not indexed")) for r in index_fb.values())
         panel = ipanel
-        if index_fb:  # only the fallback pointers are snapshotted by the engine; indexed ones keep their index rows
-            fb_panel = memory({"action": "panel", "principal": principal, "names": sorted(index_fb)})
+        # Only a pointer whose registry row is newer than the index's (or not in it) is snapshotted by the engine.
+        if newer := sorted(n for n, r in index_fb.items() if r.startswith(("generation mismatch", "not indexed"))):
+            fb_panel = memory({"action": "panel", "principal": principal, "names": newer})
             if fb_panel.get("pointers") is not None and not fb_panel.get("reason"):
-                panel = {"pointers": sorted(ipanel["pointers"] + [r for r in fb_panel["pointers"] if r.get("pointer") in index_fb],
+                panel = {"pointers": sorted(ipanel["pointers"] + [r for r in fb_panel["pointers"] if r.get("pointer") in newer],
                                             key=lambda r: r["pointer"])}
             else:
                 panel = fb_panel
@@ -4168,21 +4246,26 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     # Person resolution: a question about one person never reads (or confirms)
     # another person's records, and a pointer holding only theirs is not asked.
     try:
+        coverage = {}
         fts_ready = bool(idx_read and idx_read.fts_usable(FTS_VERSION)[0])
         if fts_ready:
-            served = index_served(idx_read.coverage(), [p for p in pointers if p not in index_fb])
-            homes = person_homes(pointers, idx_read.person_paths(served)
+            coverage = idx_read.coverage()
+            served = index_served(coverage, [p for p in pointers if p not in index_fb])
+            held_by = set(served)
+            # every file an ask can name: indexed, edited (read as it is now) or held (named as held)
+            files = [r for r in idx_read.file_shas() if r[0] in held_by] + idx_read.edited_candidates(served) + idx_read.held_candidates(served)
+            homes = person_homes(pointers, idx_read.person_paths(served) + folder_profiles(question, (r[1] for r in files))
                                  + [p for ptr in pointers if ptr not in served for p in load_cache_files(ptr)])
         else:
             homes = person_homes(pointers)
     except sqlite3.Error as e:
-        idx_read, index_fb, fts_ready = index_failed(idx_read, e), {}, False
+        idx_read, index_fb, fts_ready, coverage = index_failed(idx_read, e), {}, False, {}
         homes = person_homes(pointers)
     folks = people_of(homes)
     who = question_people(question, folks)
     # A question about someone else (a person folder of any agent here) when the asker holds no files of theirs:
     # the asker's own files are about other people, so nothing here can answer it. Say so; never confirm them.
-    strangers = sorted(named_people(question, fleet_people()) - set(folks)) if not who else []
+    strangers = sorted(named_people(question, fleet_people()) - set(folks)) if not who and may_name_someone(question) else []
     if strangers:
         _STAGE["person"] = {"who": [], "not_held": strangers, "dropped": []}
         names = ", ".join(strangers)
@@ -4280,7 +4363,8 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     # to list: Jev's navigate names its candidate files, which join the zoom's file pick (judged like any file, never
     # read unpicked). One batched call, at most NAV_FALLBACK_MAX sets, named in the trace as routing_fallback.
     def has_local(p):
-        own = (idx_read.has_entries(p) if fts_ready and p not in index_fb and p not in view_pointers else bool(load_cache_files(p)))
+        n = coverage.get(p, {}).get("entries") if p not in index_fb and p not in view_pointers else None  # as the updater last saw it
+        own = n > 0 if n is not None else bool(load_cache_files(p))
         return own or bool(_LOCAL_ROWS.get(p)) or (p not in view_pointers and covered_by_parent(p, original_pointers))
     nav_ptrs = [p for p in pointers if not has_local(p)]
     _STAGE["routing_fallback"] = [f"{p}: no local rows" for p in nav_ptrs[:min(NAV_FALLBACK_MAX, STAGE_LIST_CAP)]]
@@ -4409,9 +4493,7 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     # those copies ARE its answers. Folder inventory already keeps the copies out of every
     # other pointer (prepare_bulk.is_bench_dataset), so a path that reaches here came from its
     # own registered pointer and must not be dropped by where it lives.
-    names_of = {ptr: connector_names(ptr) for ptr in {m[2] for m in merged}}
-    merged = sorted((m for m in merged if not prepare_bulk.is_test_material(
-                         m[1], prepare_bulk.named_exactly(Path(m[1]).name, names_of[m[2]]))
+    merged = sorted((m for m in merged if not scratch_file(m[1], m[2])
                      and not other_person(m[1])), reverse=True)
     routed = list(dict.fromkeys(p for _, p, _ in merged))
     route = {}
@@ -4424,71 +4506,41 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     # question; the content check still decides what is kept.
     reads = {}  # one read+sha pass shared by edited_held and word_search
     use_stat_memo(principal)  # ...and a stat-keyed memo across asks: an unchanged file is not re-read
-    icands, fitems, ftocs, fts_nums, fb_paths, vouched, ix_ptrs = None, None, None, None, set(), set(), []
+    icands, fitems, ftocs, fts_nums, fb_paths, ix_drop, ix_ptrs = None, None, None, None, set(), set(), []
     held_ix = []  # the index's held rows (reviewed bytes the secret scan now holds) of the sets it serves
     if idx_read:
         try:
-            # Index read path: candidates come from the index rows; no file is read or hashed here. Edited files
-            # are found by the updater, or at read below for the files actually served.
-            ix_ptrs = [p for p in search_pointers if p not in index_fb]
-            ix_ptrs = index_served(idx_read.coverage(), ix_ptrs)
-            fb_ptrs = [p for p in search_pointers if p not in ix_ptrs]
-            picked, fwhy = fts_pick(idx_read, with_people(question, who), ix_ptrs, who, other_person) if ix_ptrs else (None, "the index holds none of the searched pointers")
+            # Index read path: the shortlist comes from the index's word table. Files it cannot answer for (edited or
+            # deleted since the updater ran, or in a set it does not hold currently) are found first and read as they are now.
+            served = index_served(coverage or idx_read.coverage(), [p for p in search_pointers if p not in index_fb])
+            ix_ptrs = list(search_pointers)
+            gap_cands, ix_drop = index_gaps(idx_read, ix_ptrs, [p for p in ix_ptrs if p not in served], other_person, reads)
+            fb_paths = {c[1] for c in gap_cands}
+            idx_read.leave_out(ix_drop)
+            picked, fwhy = fts_pick(idx_read, with_people(question, who), ix_ptrs, who, other_person, gap_cands)
             if picked:
                 icands, fitems, ftocs, fts_nums, ftrace = picked
-                out_of_scope = set()  # the FTS scope already left out other people's files
                 _STAGE["index"]["fts"] = ftrace
             else:
                 _STAGE["index"]["fts"] = {"used": False, "fallback": fwhy}
-                icands = idx_read.candidates(ix_ptrs)
-                out_of_scope = {p for _ptr, p, _e in icands if other_person(p)}
-                icands = index_candidates(idx_read, ix_ptrs, out_of_scope)
-            edited = {"secret": [], "stuck": [], "refresh": []}
-            held_ix = [c for c in idx_read.held_candidates(ix_ptrs) if not other_person(c[1])]
-            if fb_ptrs:
-                # Pointers the index does not hold completely and currently: today's path, here, for each of them. Their
-                # files are read and sha-checked as today (word search and TOC corpus), not vouched for by the index.
-                fb_out = {p for ptr in fb_ptrs for p in load_cache_files(ptr) if other_person(p)}
-                out_of_scope |= fb_out
-                fb_cands = fallback_candidates(idx_read, fb_ptrs, ix_ptrs, fb_out)
-                fb_paths = {c[1] for c in fb_cands}
-                icands = (icands or []) + fb_cands
-                if fts_nums and fb_cands:
-                    # A fallback file whose current sha still equals its reviewed sha and the index's stored sha uses the
-                    # stored word item and TOC page (no open, no rebuild). A changed or unindexed file is re-read as before.
-                    # sha first (stat memo, no read): only a file still at its reviewed bytes can use its stored rows, so
-                    # the rows (JSON parsed) of an edited file are never fetched.
-                    same = {p for _ptr, p, e in fb_cands if sha_of(p, reads) == e.get("sha256")}
-                    stored = {p: (it, tr) for _p, p, _e, it, tr in idx_read.fts_rows(same)} if same else {}
-                    for _ptr, p, e in fb_cands:
-                        it, tr = stored.get(p, (None, None))
-                        if not (it or tr):
-                            continue
-                        sha = sha_of(p, reads)
-                        if sha is None or sha != e.get("sha256"):
-                            continue
-                        if _valid_item(it, sha):
-                            fitems[p] = it
-                            vouched.add(p)
-                        if isinstance(tr, dict) and tr.get("sha256") == sha:
-                            ftocs[p] = tr
-                if fts_nums:
-                    fts_nums["local"] = set(fts_nums["local"]) | fb_paths  # scored with the shortlist, like the edited files
-                edited = edited_held(fb_ptrs, fb_out, reads)
+                icands = [c for c in index_candidates(idx_read, ix_ptrs) if c[1] not in ix_drop | fb_paths and not other_person(c[1])] + gap_cands
+            out_of_scope = set()  # both lists already left out other people's files
+            edited = edited_held(ix_ptrs, reads=reads, cands=gap_cands)
+            held_ix = [c for c in idx_read.held_candidates(served) if not other_person(c[1])]
         except sqlite3.Error as e:  # locked by the updater, damaged: today's path answers this ask
             idx_read, index_fb = index_failed(idx_read, e), {}
             icands = fitems = ftocs = fts_nums = None
-            fb_paths, vouched, held_ix = set(), set(), []
+            fb_paths, ix_drop, held_ix = set(), set(), []
     if not idx_read:
         out_of_scope = {p for ptr in search_pointers for p in load_cache_files(ptr) if other_person(p)}
         edited = edited_held(search_pointers, out_of_scope, reads)  # once per searched set, not per search path
     held_found = []  # reviewed, unchanged files whose text scans as a secret: searched by neither path, named as held
     held_paths = {c[1] for c in held_ix}
     toc_error = ""  # set when the zoom crashed (after its retry): a not-found is then uncertain
-    found = word_search(with_people(question, who), search_pointers, skip=out_of_scope,
+    found = word_search(with_people(question, who), search_pointers, skip=out_of_scope | (ix_drop - fb_paths),
                         reads=reads, index_path=None if fts_nums else sdir / WORD_INDEX_FILE,
                         item_cache=sdir / word_item_cache_file() if fts_nums else None,
-                        **({"candidates": (icands or []) + held_ix, "read_paths": (fb_paths - vouched) | held_paths}
+                        **({"candidates": (icands or []) + held_ix, "read_paths": fb_paths | held_paths}
                            if idx_read else {}),
                         **({"items": fitems, "fts": fts_nums} if fts_nums else {}),
                         extra=set(edited["secret"]) | held_paths, held=held_found,
@@ -4531,6 +4583,8 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
     word_scores = {p: sc for sc, p, _ptr in (_STAGE.get("word") or {}).get("all") or []}
     r0 = toc_search.retried()  # a judge batch that fails is asked once more inside the zoom (toc_search.score_items)
     try:
+        if _STAGE.get("harness_only"):  # its first pick is a judge call, refused at the door: say so without preparing it
+            raise judges.Unreachable(HARNESS_NO_CHECK)
         tfiles, tparts, ttrace = zoom.run(question, store, found, zoom_hooks, joins=list(joins), word=word_scores)
         _STAGE["toc_parts"] = tparts
         _STAGE["outlines"] = ttrace.pop("outlines", None) or {}
@@ -4549,7 +4603,9 @@ def _lookup(question: str, principal: str, sdir: Path) -> int:
         # Verify-at-read: only the files about to be served are hashed, whatever the corpus size.
         try:
             by_path = ({p: (ptr_, e) for p, (ptr_, e, _t) in ix_store.rows(to_check).items()} if ix_store else
-                       {p: (ptr_, e) for ptr_, p, e in icands if p not in fb_paths})
+                       {p: (ptr_, e) for ptr_, p, e in icands})
+            by_path.update({p: (ptr_, e) for ptr_, p, e in icands if p in fb_paths and p in by_path})  # the entry this ask read it under
+            idx_read.db.rollback()  # the snapshot is over: index_verify may write (mark_stale)
             to_check, vinfo = index_verify(idx_read, to_check, by_path, edited)
             _STAGE["index"].update({"verified": vinfo["verified"], "mismatch": vinfo["mismatch"][:STAGE_LIST_CAP],
                                     "gone": vinfo["gone"][:STAGE_LIST_CAP]})

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Flag on (SUPERJEV_INDEX=1) loses no answer: the index answers only for a pointer it holds completely and currently
-(same generation as the registry, files held, not stale); every other pointer is served by today's path in the same
+(same generation as the registry, files held); every other pointer's file list comes from its prepare-cache in the same
 ask, named in the trace as index.fallback.pointers. Made-up state and a stub judge, no network, no spend.
 
     python3 -m pytest skills/super-jev/tests/test_index_pointer_fallback.py -q
@@ -42,7 +42,7 @@ def owner_of_planted(notes, fname):
     return next(notes.rglob(fname)).parent.name
 
 
-def test_stale_pointer_is_served_by_todays_path(tmp_path, monkeypatch, capsys):
+def test_a_stale_pointer_is_served_by_the_index_with_its_edited_file_read_now(tmp_path, monkeypatch, capsys):
     notes, names, sdir = build(tmp_path, monkeypatch, 40)
     Rig(monkeypatch, notes, names)
     sync(sdir)
@@ -50,9 +50,7 @@ def test_stale_pointer_is_served_by_todays_path(tmp_path, monkeypatch, capsys):
     target.write_text("# zorblax\nzorblax quenth shipment arrives on the ninth of June.\n")
     sync(sdir)  # the updater saw the edit: its pointer is stale
     stage = same_top5(monkeypatch, capsys, sdir, PLANTED[0][0], "zorblax.md")
-    assert stage["used"] is True
-    assert [r.split(":")[0] for r in stage["fallback"]["pointers"]] == [target.parent.name]
-    assert "stale" in stage["fallback"]["pointers"][0]
+    assert stage["used"] is True and "fallback" not in stage and stage["fts"]["edited"] == 1
 
 
 def test_zero_file_pointer_is_served_by_todays_path(tmp_path, monkeypatch, capsys):
@@ -75,7 +73,7 @@ def test_generation_mismatch_is_served_by_todays_path(tmp_path, monkeypatch, cap
     sync(sdir)
     owner = owner_of_planted(notes, "wumpet.md")
     # the registry refreshed the pointer after the last sync: its generation is no longer the one indexed
-    monkeypatch.setattr(ask, "engine_generations", lambda: {n: (2 if n == owner else 1) for n in names})
+    monkeypatch.setattr(ask, "engine_visible", lambda principal: {n: (2 if n == owner else 1) for n in names})
     stage = same_top5(monkeypatch, capsys, sdir, PLANTED[2][0], "wumpet.md")
     assert stage["fallback"]["pointers"] == [f"{owner}: generation mismatch (index holds an older refresh)"]
 
@@ -90,7 +88,7 @@ def test_a_pointer_a_walk_emptied_is_held_complete_after_the_fix(tmp_path, monke
     (cdir / "zz-sweep.json").write_text(json.dumps({str(sweep): {"sha256": hashlib.sha256(sweep.read_bytes()).hexdigest(), "pass": False}}))
     (cdir / "zz-sweep-report.json").write_text(json.dumps({"pointer": "zz-sweep", "principals": [PRINCIPAL], "roots": [str(notes / sweep.parent.name)]}))
     allp = [*names, "zz-sweep"]
-    monkeypatch.setattr(ask, "engine_visible", lambda principal: set(allp))
+    monkeypatch.setattr(ask, "engine_visible", lambda principal: dict.fromkeys(allp, 1))
     monkeypatch.setattr(ask, "memory", lambda req: {"status": "cache-miss", "checked": []} if req["action"] == "cached" else
                         {"pointers": [{"pointer": n, "snapshotStatus": "ready", "generation": 1} for n in allp]})
     sync(sdir)
@@ -115,7 +113,7 @@ def test_mixed_ask_one_good_and_one_stale_pointer(tmp_path, monkeypatch, capsys)
     sync(sdir)
     for question, fname in (PLANTED[0][0], "zorblax.md"), (PLANTED[1][0], "plimbus.md"):
         stage = same_top5(monkeypatch, capsys, sdir, question, fname)
-        assert stage["used"] is True and [r.split(":")[0] for r in stage["fallback"]["pointers"]] == [stale_one]
+        assert stage["used"] is True and "fallback" not in stage and stage["fts"]["edited"] == 1
     flag(monkeypatch, True)
     both = ask_it("zorblax quenth shipment plimbus frontier gate", sdir, capsys)[1]
     flag(monkeypatch, False)

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -212,22 +213,67 @@ def _resolve_local_model_dir(model_id: str) -> str:
     local_dir = Path(model_id).expanduser()
     if local_dir.is_dir():
         return str(local_dir)
-    from huggingface_hub import try_to_load_from_cache
-    cached = try_to_load_from_cache(model_id, "model.safetensors")
-    if isinstance(cached, str) and Path(cached).is_file():
-        return str(Path(cached).parent)
+    # The hub cache's own layout, read directly (importing huggingface_hub costs 0.3 s per ask).
+    hub = Path(os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+               or Path(os.environ.get("HF_HOME") or Path(os.environ.get("XDG_CACHE_HOME") or "~/.cache") / "huggingface") / "hub").expanduser()
+    repo = hub / ("models--" + model_id.replace("/", "--"))
+    try:
+        snap = repo / "snapshots" / (repo / "refs" / "main").read_text().strip()
+        if (snap / "model.safetensors").is_file():
+            return str(snap)
+    except OSError:
+        pass
     raise FileNotFoundError(
         f"model '{model_id}' not in local cache (offline-only; cache it locally or set SUPERJEV_HYBRID_MODEL)"
     )
 
 
+def _static_model(cls, folder: Path):
+    """The model built from its three files with the library's own constructor, or None for a layout this does not know.
+    from_pretrained() gives the same model but imports the hub client and an HTTP stack first (0.4 s per ask)."""
+    try:
+        from safetensors.numpy import load_file
+        from tokenizers import Tokenizer
+        config = json.loads((folder / "config.json").read_text())
+        tensors = load_file(folder / "model.safetensors")
+        if "embeddings" not in tensors or set(tensors) - {"embeddings", "weights", "mapping"}:
+            return None
+        return cls(vectors=tensors["embeddings"], tokenizer=Tokenizer.from_file(str(folder / "tokenizer.json")), config=config,
+                   weights=tensors.get("weights"), token_mapping=tensors.get("mapping"),
+                   normalize=config.get("normalize", False), max_length=config.get("max_length", 512))
+    except Exception:  # noqa: BLE001 -- another library version or layout: its own loader decides
+        return None
+
+
+_LOAD_LOCK = threading.Lock()
+
+
+def warm() -> threading.Thread:
+    """Load the libraries and the model beside the ask's own disk reads (0.2 to 0.3 s that the vector step then does not
+    wait for). It ends with the ask; a failure here is met again, and handled, by the search itself."""
+    def load():
+        try:
+            if is_enabled():
+                _load_model_encoder(resolved_model_id())
+        except Exception:  # noqa: BLE001
+            pass
+    t = threading.Thread(target=load)
+    t.start()
+    return t
+
+
 def _load_model_encoder(model_id: str) -> Callable[[list[str]], object]:
     """Lazily load and cache StaticModel from local disk ONLY (zero network calls)."""
+    with _LOAD_LOCK:
+        return _load_model_encoder_locked(model_id)
+
+
+def _load_model_encoder_locked(model_id: str) -> Callable[[list[str]], object]:
     model = _MODEL_CACHE.get(model_id)
     if model is None:
         from model2vec import StaticModel
         local_dir = _resolve_local_model_dir(model_id)
-        model = StaticModel.from_pretrained(local_dir)
+        model = _static_model(StaticModel, Path(local_dir)) or StaticModel.from_pretrained(local_dir)
         _MODEL_CACHE[model_id] = model
     return model.encode
 
@@ -309,7 +355,7 @@ class VectorCache:
         return len(gone)
 
 
-def _rank_matrix(paths: list[str], mat, qv, top_k: int, *, min_cosine: float = VEC_MIN_COSINE) -> list[str]:
+def _rank_matrix(paths: list[str], mat, qv, top_k: int, *, min_cosine: float = VEC_MIN_COSINE, keep=None) -> list[str]:
     import numpy as np
     if not paths or mat.shape[0] == 0:
         return []
@@ -320,6 +366,14 @@ def _rank_matrix(paths: list[str], mat, qv, top_k: int, *, min_cosine: float = V
     eligible = np.flatnonzero(scores >= min_cosine)
     if eligible.size == 0:
         return []
+    if keep is not None:  # a per-file rule too slow for the whole corpus: asked best-first, until top_k pass
+        out = []
+        for i in sorted(eligible.tolist(), key=lambda i: (-float(scores[i]), paths[i])):
+            if keep(paths[i]):
+                out.append(paths[i])
+                if len(out) == top_k:
+                    break
+        return out
     k_eff = min(top_k, int(eligible.size))
     if k_eff < int(eligible.size):
         sub_scores = scores[eligible]
@@ -517,8 +571,8 @@ def search_index_sqlite(
 
     Cache-first: reads `fts_map` + `toc`/`tocpage` signatures first and only parses `witems`
     for cache misses (new or changed files). Secret-held files are excluded (`witems.secret`).
-    `extra_docs`: optional `{path: (pointer, doc_sig, meta_terms_text)}` for edited/fallback docs
-    outside `fts_map`.
+    `extra_docs`: optional `{path: (pointer, doc_sig, meta_terms_text or a function making it)}` for edited docs
+    outside `fts_map`; their vectors are stored by signature like the indexed ones.
 
     Returns `(vec_paths, ptr_by_path, trace_info)`. Fails open cleanly on any error.
     """
@@ -551,8 +605,6 @@ def search_index_sqlite(
                     continue
                 if out_of_scope_fn is not None and out_of_scope_fn(path):
                     continue
-                if test_material_fn is not None and test_material_fn(path, ptr):
-                    continue
                 ptr_by_path[path] = ptr
                 # Signature combines file content sha + stored label blob so label edits also invalidate cache.
                 sig_by_path[path] = hashlib.sha256(f"{sha}\n{lab or ''}".encode("utf-8", "replace")).hexdigest()[:32]
@@ -569,6 +621,10 @@ def search_index_sqlite(
             ptr_by_path[path] = ptr
             sig_by_path[path] = sig
             extra_meta[path] = text
+
+        def text_of(path):
+            text = extra_meta[path]
+            return text() if callable(text) else text
 
         all_paths = sorted(ptr_by_path.keys())
         if not all_paths:
@@ -610,7 +666,7 @@ def search_index_sqlite(
         if miss_index_paths:
             miss_texts_map.update(_load_meta_from_index(db, miss_index_paths, home=home))
         for p in miss_extra_paths:
-            miss_texts_map[p] = extra_meta[p]
+            miss_texts_map[p] = text_of(p)
 
         # Drop any index path whose witem was missing or marked secret.
         miss_paths_valid = [p for p in (miss_index_paths + miss_extra_paths) if p in miss_texts_map]
@@ -622,7 +678,7 @@ def search_index_sqlite(
             if expected_dim is not None and dim != expected_dim:
                 # Re-encode everything cleanly if embedding dimension changed.
                 full_texts = _load_meta_from_index(db, [p for p in all_paths if p not in extra_meta], home=home)
-                full_texts.update(extra_meta)
+                full_texts.update({p: text_of(p) for p in extra_meta})
                 valid_all = [p for p in all_paths if p in full_texts]
                 encoded = _l2_normalize(encode_fn([full_texts[p] for p in valid_all]))
                 dim = int(encoded.shape[1])
@@ -633,8 +689,7 @@ def search_index_sqlite(
             for idx, p in enumerate(miss_paths_valid):
                 v = np.ascontiguousarray(encoded[idx], dtype=np.float32)
                 vec_by_path[p] = v
-                if p not in extra_meta:  # cache stable indexed docs; edited docs stay ephemeral
-                    to_store.append((p, sig_by_path[p], dim, v.tobytes()))
+                to_store.append((p, sig_by_path[p], dim, v.tobytes()))
             if cache is not None and to_store:
                 try:
                     cache.put_many(to_store)
@@ -650,7 +705,8 @@ def search_index_sqlite(
         qv = _l2_normalize(np.asarray(q_raw, dtype=np.float32)[0])
         if qv.shape[0] != mat.shape[1]:
             raise ValueError(f"query dim {qv.shape[0]} != doc dim {mat.shape[1]}")
-        vec_paths = _rank_matrix(eligible_paths, mat, qv, top_k=top_k, min_cosine=min_cosine)
+        vec_paths = _rank_matrix(eligible_paths, mat, qv, top_k=top_k, min_cosine=min_cosine,
+                                 keep=(lambda p: not test_material_fn(p, ptr_by_path[p])) if test_material_fn else None)
         return vec_paths, ptr_by_path, {
             "used": True,
             "model": mid,
