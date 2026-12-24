@@ -324,13 +324,13 @@ def test_walk_excludes_match_connects_rule(tangle):
 
 
 @pytest.mark.parametrize("backwards", [False, True])
-def test_the_order_the_disk_lists_folders_in_changes_nothing(tmp_path, monkeypatch, backwards):
+def test_excludes_match_connect_in_any_disk_order(tmp_path, monkeypatch, backwards):
     top = tmp_path / "top"
-    for n in ("b/c.md", "b/d/e.md", "b/d/in/f.md"):
+    for n in ("a/g.md", "b/c.md", "b/d/e.md", "b/d/in/f.md", "b/dd/h.md"):
         touch(top / n)
-    touch(top / "a" / "g.md")
-    (top / "b" / "lnk").symlink_to(top / "b" / "d")          # beside the folder it repeats
-    (top / "a" / "lnk_in").symlink_to(top / "b" / "d" / "in")  # walked before it, and into the middle of it
+    (top / "b" / "lnk").symlink_to(top / "b" / "d")            # beside the folder it repeats
+    (top / "a" / "lnk_in").symlink_to(top / "b" / "d" / "in")  # in another folder, and into the middle of it
+    (top / "loop").symlink_to(top)
     real = os.walk
 
     def listed(*a, **k):
@@ -339,15 +339,10 @@ def test_the_order_the_disk_lists_folders_in_changes_nothing(tmp_path, monkeypat
             yield d, dirs, files
     monkeypatch.setattr(os, "walk", listed)
     fi = FileIndex("t", tmp_path / "i.sqlite")
-
-    def walk(*ex):
-        updater = sorted(str(Path(p).relative_to(top)) for p in fi._walk([str(top)], list(ex)))
-        connect = sorted(str(Path(p).relative_to(top)) for p in pb.inventory([top], excludes=list(ex))[0])
-        assert updater == connect  # one rule for both
-        return updater
-    assert walk() == ["a/g.md", "a/lnk_in/f.md", "b/c.md", "b/d/e.md"]
-    assert walk("b/d") == ["a/g.md", "b/c.md"]  # no link brings an excluded folder back
-    assert walk("b/lnk") == walk()
+    for ex in ([], ["b/d"], ["b/lnk"], ["b/d/in"], ["a/lnk_in"], ["b"], ["b/d", "b/lnk"], ["loop"]):
+        updater = sorted(fi._walk([str(top)], ex))
+        assert updater == sorted(str(p) for p in pb.inventory([top], excludes=ex)[0]), ex
+        assert (str(top / "b" / "dd" / "h.md") in updater) == (ex != ["b"])
 
 
 def test_a_root_with_an_exclude_does_not_collide_with_a_sibling_root(tmp_path):
